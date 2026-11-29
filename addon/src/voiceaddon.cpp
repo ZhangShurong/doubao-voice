@@ -1,8 +1,12 @@
 /*
  * doubao-voice —— fcitx5 语音输入插件。
  *
- * 不是"另一个输入法"，而是常驻模块：在 PreInputMethod 阶段旁听按键，
- * 因此不用切输入法，囧月拼音照常工作。按住触发键说话，松开上屏。
+ * 设计要点：
+ *   * 不是另一个输入法，而是常驻模块，在 PreInputMethod 阶段旁听按键，
+ *     所以不用切输入法，囧月拼音照常工作。
+ *   * 不持有裸 InputContext 指针，改用 TrackableObjectReference，
+ *     客户端窗口关掉后引用自动失效，避免悬空指针把 fcitx5 带崩。
+ *   * 窗口失焦立即中止本次会话，绝不往已经消失的输入框里写东西。
  */
 
 #include <fcitx/addonfactory.h>
@@ -16,13 +20,13 @@
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/eventloopinterface.h>
 #include <fcitx-utils/keysym.h>
+#include <fcitx-utils/trackableobject.h>
 
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -95,18 +99,23 @@ void debugLog(const std::string &line) {
 class VoiceAddon final : public fcitx::AddonInstance {
 public:
     explicit VoiceAddon(fcitx::Instance *instance) : instance_(instance) {
-        handler_ = instance_->watchEvent(
+        keyHandler_ = instance_->watchEvent(
             fcitx::EventType::InputContextKeyEvent,
             fcitx::EventWatcherPhase::PreInputMethod,
             [this](fcitx::Event &event) { handleKey(event); });
+
+        focusHandler_ = instance_->watchEvent(
+            fcitx::EventType::InputContextFocusOut,
+            fcitx::EventWatcherPhase::PostInputMethod,
+            [this](fcitx::Event &event) { handleFocusOut(event); });
     }
 
-    ~VoiceAddon() override {
-        detachSocket();
-        ic_ = nullptr;
-    }
+    ~VoiceAddon() override { detachSocket(); }
 
 private:
+    fcitx::InputContext *ic() const { return icRef_.get(); }
+
+    // ---- 按键 ----
     void handleKey(fcitx::Event &event) {
         auto &keyEvent = static_cast<fcitx::KeyEvent &>(event);
         const auto sym = keyEvent.key().sym();
@@ -126,27 +135,39 @@ private:
             return;
         }
 
-        // 松手即收尾。不比对 sym：部分前端在 release 上给的 sym 并不稳定。
         if (listening_) {
             stopListening();
             keyEvent.filter();
         }
     }
 
-    void startListening(fcitx::InputContext *ic) {
-        if (ic == nullptr) {
+    // 输入框失去焦点：立刻放弃这次会话，避免往已销毁的上下文里写
+    void handleFocusOut(fcitx::Event &event) {
+        auto &icEvent = static_cast<fcitx::InputContextEvent &>(event);
+        if (fd_ < 0) {
             return;
         }
-        ic_ = ic;
+        if (icRef_.isValid() && icEvent.inputContext() == icRef_.get()) {
+            debugLog("focus out, cancel session");
+            sendLine("CANCEL");
+            aborted_ = true;
+        }
+    }
+
+    void startListening(fcitx::InputContext *context) {
+        if (context == nullptr) {
+            return;
+        }
+        icRef_ = context->watch();
         listening_ = true;
+        aborted_ = false;
         partial_.clear();
-        debugLog("start");
+        debugLog("start program=" + context->program());
 
         if (!connectDaemon()) {
             debugLog("start failed: no daemon");
             listening_ = false;
-            ic_ = nullptr;
-            clearPreedit();
+            icRef_.unwatch();
             return;
         }
         sendLine("START");
@@ -163,23 +184,24 @@ private:
 
     void finishSession() {
         detachSocket();
-        if (ic_) {
+        if (ic() != nullptr) {
             clearPreedit();
         }
-        ic_ = nullptr;
+        icRef_.unwatch();
         partial_.clear();
         listening_ = false;
+        aborted_ = false;
     }
 
     // ---- 守护进程 ----
     bool tryConnect() {
-        const std::string path = socketPath();
         int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd < 0) {
             return false;
         }
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
+        const std::string path = socketPath();
         std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
         if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
             ::close(fd);
@@ -197,7 +219,6 @@ private:
         if (tryConnect()) {
             return true;
         }
-        // 连不上：可能是上一次留下的死 socket，删掉再拉起守护进程。
         ::unlink(socketPath().c_str());
         if (!spawnDaemon()) {
             return false;
@@ -272,7 +293,7 @@ private:
             return false;
         }
         handleLines();
-        return true;
+        return fd_ >= 0;
     }
 
     void handleLines() {
@@ -287,19 +308,19 @@ private:
             const std::string body =
                 line.size() > 2 ? line.substr(2) : std::string();
             switch (tag) {
-            case 'S':
-                // 不在输入框里写任何提示文字，状态交给悬浮指示器。
-                break;
-            case 'P':
-                if (!body.empty()) {
-                    partial_ = body;
+            case 'T':
+                // 润色期间的预编辑：先让用户看到原文
+                if (!aborted_ && !body.empty()) {
                     setPreedit(body);
                 }
                 break;
             case 'F':
                 debugLog("final: " + body);
-                if (ic_ && !body.empty()) {
-                    ic_->commitString(body);
+                if (!aborted_ && !body.empty()) {
+                    clearPreedit();
+                    if (auto *context = ic()) {
+                        context->commitString(body);
+                    }
                 }
                 finishSession();
                 break;
@@ -308,7 +329,7 @@ private:
                 finishSession();
                 break;
             default:
-                // 未知消息直接忽略，绝不能因为一条 UI 消息把会话打断。
+                // 未知消息直接忽略，绝不能因为一条 UI 消息把会话打断
                 break;
             }
             if (fd_ < 0) {
@@ -318,8 +339,10 @@ private:
     }
 
     void onDaemonClosed() {
-        if (ic_ && !partial_.empty()) {
-            ic_->commitString(partial_);
+        if (!aborted_ && listening_) {
+            if (auto *context = ic(); context && !partial_.empty()) {
+                context->commitString(partial_);
+            }
         }
         finishSession();
     }
@@ -341,31 +364,35 @@ private:
     }
 
     void setPreedit(const std::string &text) {
-        if (ic_ == nullptr || !ic_->hasFocus()) {
+        auto *context = ic();
+        if (context == nullptr || !context->hasFocus()) {
             return;
         }
         fcitx::Text preedit;
         preedit.append(text);
-        ic_->inputPanel().setClientPreedit(preedit);
-        ic_->updatePreedit();
+        context->inputPanel().setClientPreedit(preedit);
+        context->updatePreedit();
     }
 
     void clearPreedit() {
-        if (ic_ == nullptr) {
+        auto *context = ic();
+        if (context == nullptr) {
             return;
         }
-        ic_->inputPanel().reset();
-        ic_->updatePreedit();
+        context->inputPanel().reset();
+        context->updatePreedit();
     }
 
     fcitx::Instance *instance_;
-    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> handler_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> keyHandler_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> focusHandler_;
     std::unique_ptr<fcitx::EventSourceIO> io_;
+    fcitx::TrackableObjectReference<fcitx::InputContext> icRef_;
     int fd_ = -1;
     std::string inbuf_;
     std::string partial_;
-    fcitx::InputContext *ic_ = nullptr;
     bool listening_ = false;
+    bool aborted_ = false;
 };
 
 class VoiceAddonFactory final : public fcitx::AddonFactory {

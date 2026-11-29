@@ -26,7 +26,7 @@ import signal
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from refine import clean as clean_text, refine as llm_refine  # noqa: E402
+from refine import clean as clean_text, llm_config, refine as llm_refine  # noqa: E402
 from volc_asr import DEFAULT_RESOURCE, VolcStreamingASR  # noqa: E402
 
 log = logging.getLogger("voxd")
@@ -256,6 +256,7 @@ class Daemon:
 
             if self.cancel_requested:
                 log.info("会话取消")
+                self.emit("E cancelled")
                 return
 
             text = await asr.finish()
@@ -264,7 +265,8 @@ class Daemon:
                 self.emit(f"E {asr.error}")
                 return
 
-            text = clean_text(text)
+            raw = text
+            text = clean_text(raw)
             log.info("识别结果: %s", text)
 
             # 先让麦克风停下，再做可能较慢的润色
@@ -277,13 +279,22 @@ class Daemon:
                 proc = None
 
             if text:
-                # 告诉指示器"正在润色"，插件那边什么都不用做，等最终结果
-                self.emit("W", only_watchers=True)
-                loop = asyncio.get_running_loop()
-                refined = await loop.run_in_executor(None, llm_refine, text, self.cfg)
-                if refined and refined != text:
-                    log.info("润色结果: %s", refined)
-                    text = refined
+                # 先把原文作为预编辑推给插件，用户松手就能看见字
+                self.emit(f"T {text}")
+                conf = llm_config(self.cfg)
+                # 短句且规则没改动过，润色收益很小，直接省掉这两秒
+                worth = not (len(text) < 12 and text == raw)
+                if worth and conf["enabled"] and conf["model"]:
+                    self.emit("W", only_watchers=True)
+                    loop = asyncio.get_running_loop()
+                    refined = await loop.run_in_executor(None, llm_refine, text, self.cfg)
+                    if refined and refined != text:
+                        log.info("润色结果: %s", refined)
+                        text = refined
+                    else:
+                        log.info("润色跳过或失败，用原文")
+                else:
+                    log.info("短句无需润色，直接上屏")
 
             # 一次性提交最终文本，全程不做删除/替换
             self.emit(f"F {text}")
