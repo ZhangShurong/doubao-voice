@@ -42,6 +42,7 @@ DEFAULTS = {
         "enable_punc": "true",
         "enable_itn": "true",
         "max_seconds": "120",
+        "end_window_size": "500",
     },
     "audio": {
         "source": "",
@@ -227,6 +228,7 @@ class Daemon:
             asr = VolcStreamingASR(
                 self.api_key,
                 resource_id=asr_cfg.get("resource_id", DEFAULT_RESOURCE),
+                end_window_ms=int(asr_cfg.get("end_window_size", 500)),
                 enable_punc=as_bool(asr_cfg.get("enable_punc"), True),
                 enable_itn=as_bool(asr_cfg.get("enable_itn"), True),
                 on_partial=on_partial,

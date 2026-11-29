@@ -25,6 +25,14 @@ CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 # 重复标点
 DUP_PUNCT_RE = re.compile(r"([，。！？；：、,.!?;:…])\1+")
 
+# 这些词后面不可能真的结束一句话，多半是 VAD 在停顿处硬插了标点
+DANGLING_TAIL = (
+    "这个", "那个", "这些", "那些", "这种", "那种", "一个", "每个",
+    "和", "跟", "与", "或", "以及",
+)
+# 只在句号/逗号/顿号上修，问号感叹号可能是真的
+SOFT_PUNCT = "。，、,."
+
 
 def _strip_fillers(segment: str) -> str:
     """删句首语气词，但保证删完还剩内容。"""
@@ -43,6 +51,29 @@ def _clean_segment(segment: str) -> str:
     segment = REPEAT_RE.sub(r"\1", segment)
     segment = _strip_fillers(segment)
     return segment.strip()
+
+
+def _drop_dangling_punct(text: str) -> str:
+    """删掉「这个。」这种把半句话切断的标点。
+
+    ASR 的 VAD 会在停顿处强行断句，于是出现「我感觉这个。润色还是差一点。」
+    这类明显不成立的句号。这里只在句尾是限定词/连词时合并。
+    """
+    out: list[str] = []
+    buffer = ""
+    for ch in text:
+        if ch in PUNCT:
+            buffer += ch
+            stripped = buffer.rstrip(SOFT_PUNCT)
+            if ch in SOFT_PUNCT and stripped.endswith(DANGLING_TAIL):
+                buffer = stripped          # 丢掉这个标点，和后面连起来
+                continue
+            out.append(buffer)
+            buffer = ""
+        else:
+            buffer += ch
+    out.append(buffer)
+    return "".join(out).strip()
 
 
 def clean(text: str) -> str:
@@ -67,6 +98,7 @@ def clean(text: str) -> str:
 
     cleaned_text = "".join(out).strip()
     cleaned_text = DUP_PUNCT_RE.sub(r"\1", cleaned_text)
+    cleaned_text = _drop_dangling_punct(cleaned_text)
     # 删完可能留下开头的标点
     cleaned_text = cleaned_text.lstrip("，、；：,:;")
     return cleaned_text or text
