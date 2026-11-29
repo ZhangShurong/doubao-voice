@@ -16,6 +16,7 @@ import asyncio
 import gzip
 import json
 import uuid
+from difflib import SequenceMatcher
 from typing import Callable
 
 from websockets.asyncio.client import connect
@@ -225,16 +226,26 @@ class VolcStreamingASR:
 
     @staticmethod
     def _same_utterance(previous: str, current: str) -> bool:
+        """判断新窗口是不是同一句话的又一次识别。
+
+        服务端每 200ms 推一次"当前这句话"，语音一停顿它就把窗口清空重来，
+        同一个句子会被切成多个窗口。这里用相似度合并，避免把同一句
+        重复拼进去。真正换句时相似度会掉到 0.1 以下。
+        """
         if not previous or not current:
             return True
         if previous.startswith(current) or current.startswith(previous):
             return True
-        common = 0
+        prefix = 0
         for left, right in zip(previous, current):
             if left != right:
                 break
-            common += 1
-        return common >= max(1, int(min(len(previous), len(current)) * 0.5))
+            prefix += 1
+        # 同一句话被停顿切开的窗口，开头一定高度重合
+        if prefix >= 6:
+            return True
+        # 开头就分岔的，多半是另起一句；只有几乎一字不差时才合并
+        return SequenceMatcher(None, previous, current).ratio() >= 0.85
 
     def _compose(self, result: dict) -> str:
         text = result.get("text") or ""
