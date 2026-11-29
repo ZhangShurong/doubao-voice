@@ -26,13 +26,10 @@
 #include <unistd.h>
 
 #include <cerrno>
-#include <cstdint>
-#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <set>
 #include <string>
 
 #ifndef VOXD_PATH
@@ -80,16 +77,6 @@ fcitx::KeySym triggerSym() {
     return FcitxKey_Super_R;
 }
 
-size_t utf8Length(const std::string &text) {
-    size_t count = 0;
-    for (unsigned char ch : text) {
-        if ((ch & 0xC0) != 0x80) {
-            ++count;
-        }
-    }
-    return count;
-}
-
 bool debugEnabled() {
     struct stat st {};
     return ::stat((configDir() + "/debug").c_str(), &st) == 0;
@@ -125,14 +112,6 @@ private:
         const auto sym = keyEvent.key().sym();
         const bool release = keyEvent.isRelease();
 
-        // 等润色结果的窗口里用户只要敲了键，就放弃替换，免得删掉他新打的字
-        if (waitingReplace_) {
-            waitingReplace_ = false;
-            userTyped_ = true;
-            finishSession();
-            return;
-        }
-
         if (debugEnabled()) {
             debugLog("key sym=" + std::to_string(static_cast<unsigned>(sym)) +
                      " release=" + (release ? "1" : "0") +
@@ -158,15 +137,10 @@ private:
         if (ic == nullptr) {
             return;
         }
-        if (closeTimer_) {
-            closeTimer_.reset();
-            finishSession();
-        }
-        verifyTimer_.reset();
         ic_ = ic;
         listening_ = true;
         partial_.clear();
-        debugLog("start program=" + ic->program());
+        debugLog("start");
 
         if (!connectDaemon()) {
             debugLog("start failed: no daemon");
@@ -188,41 +162,13 @@ private:
     }
 
     void finishSession() {
-        closeTimer_.reset();
-        verifyTimer_.reset();
-        deletePending_ = false;
-        pendingText_.clear();
-        lastCommitted_.clear();
         detachSocket();
         if (ic_) {
             clearPreedit();
         }
         ic_ = nullptr;
         partial_.clear();
-        lastLen_ = 0;
-        waitingReplace_ = false;
-        userTyped_ = false;
         listening_ = false;
-    }
-
-    // 提交后留一小段窗口，等润色结果回来做替换
-    void scheduleClose(int milliseconds) {
-        closeTimer_.reset();
-        closeTimer_ = instance_->eventLoop().addTimeEvent(
-            CLOCK_MONOTONIC,
-            fcitx::now(CLOCK_MONOTONIC) + static_cast<uint64_t>(milliseconds) * 1000ULL,
-            0,
-            [this](fcitx::EventSourceTime *, uint64_t) {
-                finishSession();
-                return false;
-            });
-    }
-
-    bool canReplace() const {
-        // 只替换"刚才这一句"，长度异常就放弃，避免误删上下文
-        return ic_ != nullptr && ic_->hasFocus() && lastLen_ > 0 && lastLen_ <= 200 &&
-               ic_->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText) &&
-               blacklist_.count(ic_->program()) == 0;
     }
 
     // ---- 守护进程 ----
@@ -354,19 +300,8 @@ private:
                 debugLog("final: " + body);
                 if (ic_ && !body.empty()) {
                     ic_->commitString(body);
-                    partial_.clear();
-                    lastLen_ = utf8Length(body);
-                    lastCommitted_ = body;
-                    waitingReplace_ = true;
-                    userTyped_ = false;
-                    scheduleClose(5000);
-                } else {
-                    finishSession();
                 }
-                break;
-            case 'R':
-                debugLog("replace: " + body);
-                handleReplace(body);
+                finishSession();
                 break;
             case 'E':
                 debugLog("error line: " + line);
@@ -383,7 +318,7 @@ private:
     }
 
     void onDaemonClosed() {
-        if (listening_ && ic_ && !partial_.empty()) {
+        if (ic_ && !partial_.empty()) {
             ic_->commitString(partial_);
         }
         finishSession();
@@ -403,63 +338,6 @@ private:
             off += static_cast<size_t>(n);
         }
         return true;
-    }
-
-    // 润色结果迟到：先删掉刚提交的那段，确认真的删掉了再写新的。
-    // 有些客户端（Electron 系）会声称支持 surrounding text 却删不掉，
-    // 那种情况一律保留原文，绝不重复上屏。
-    void handleReplace(const std::string &body) {
-        if (body.empty() || !canReplace() || userTyped_) {
-            finishSession();
-            return;
-        }
-        const auto &before = ic_->surroundingText();
-        if (!before.isValid() ||
-            before.text().find(lastCommitted_) == std::string::npos) {
-            debugLog("replace skipped: no reliable surrounding text (program=" +
-                     ic_->program() + ")");
-            blacklist_.insert(ic_->program());
-            finishSession();
-            return;
-        }
-        pendingText_ = body;
-        deletePending_ = true;
-        ic_->deleteSurroundingText(-static_cast<int>(lastLen_), lastLen_);
-        verifyTimer_.reset();
-        verifyTimer_ = instance_->eventLoop().addTimeEvent(
-            CLOCK_MONOTONIC,
-            fcitx::now(CLOCK_MONOTONIC) + 150 * 1000ULL, 0,
-            [this](fcitx::EventSourceTime *, uint64_t) {
-                verifyDeletion();
-                return false;
-            });
-    }
-
-    void verifyDeletion() {
-        verifyTimer_.reset();
-        if (!deletePending_) {
-            return;
-        }
-        deletePending_ = false;
-        if (ic_ == nullptr || !ic_->hasFocus()) {
-            finishSession();
-            return;
-        }
-        const auto &after = ic_->surroundingText();
-        if (after.isValid() &&
-            after.text().find(lastCommitted_) != std::string::npos) {
-            debugLog("replace aborted: client kept the old text (program=" +
-                     ic_->program() + ")");
-            blacklist_.insert(ic_->program());
-            finishSession();
-            return;
-        }
-        ic_->commitString(pendingText_);
-        lastCommitted_ = pendingText_;
-        lastLen_ = utf8Length(pendingText_);
-        pendingText_.clear();
-        waitingReplace_ = false;
-        scheduleClose(600);
     }
 
     void setPreedit(const std::string &text) {
@@ -488,15 +366,6 @@ private:
     std::string partial_;
     fcitx::InputContext *ic_ = nullptr;
     bool listening_ = false;
-    size_t lastLen_ = 0;
-    bool waitingReplace_ = false;
-    bool userTyped_ = false;
-    std::string lastCommitted_;
-    std::string pendingText_;
-    bool deletePending_ = false;
-    std::unique_ptr<fcitx::EventSourceTime> verifyTimer_;
-    std::set<std::string> blacklist_;
-    std::unique_ptr<fcitx::EventSourceTime> closeTimer_;
 };
 
 class VoiceAddonFactory final : public fcitx::AddonFactory {
