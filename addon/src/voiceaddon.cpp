@@ -308,8 +308,15 @@ private:
             const std::string body =
                 line.size() > 2 ? line.substr(2) : std::string();
             switch (tag) {
+            case 'P':
+                // 边说边出字：流式中间结果直接画在光标处
+                if (!aborted_ && !body.empty()) {
+                    partial_ = body;
+                    setPreedit(body);
+                }
+                break;
             case 'T':
-                // 润色期间的预编辑：先让用户看到原文
+                // 松手后、润色回来前，保持显示最终识别文本
                 if (!aborted_ && !body.empty()) {
                     setPreedit(body);
                 }

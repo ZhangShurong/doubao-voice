@@ -279,7 +279,7 @@ class Daemon:
                 proc = None
 
             if text:
-                # 先把原文作为预编辑推给插件，用户松手就能看见字
+                # 松手后先稳住预编辑显示，润色回来再定稿
                 self.emit(f"T {text}")
                 conf = llm_config(self.cfg)
                 # 短句且规则没改动过，润色收益很小，直接省掉这两秒
