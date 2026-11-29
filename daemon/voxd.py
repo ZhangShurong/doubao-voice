@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""doubao-voice 守护进程。
+
+职责: 收音 -> 豆包流式 ASR -> 通过 Unix socket 把结果推给 fcitx5 插件和悬浮指示器。
+
+行协议（UTF-8，\\n 结尾）::
+
+    控制端 -> 服务端:  START / STOP / CANCEL
+    观察端 -> 服务端:  WATCH              （只收不发，用于指示器）
+    服务端 -> 客户端:  S                 开始收音
+                       L <0-100>         音量电平
+                       P <text>          实时中间结果
+                       F <text>          最终结果
+                       E <message>       出错
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import asyncio
+import configparser
+import logging
+import os
+import signal
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from volc_asr import DEFAULT_RESOURCE, VolcStreamingASR  # noqa: E402
+
+log = logging.getLogger("voxd")
+
+CHUNK_BYTES = 3200  # 100ms @ 16kHz mono s16le
+CONFIG_PATH = os.path.expanduser("~/.config/doubao-voice/config.ini")
+
+DEFAULTS = {
+    "asr": {
+        "resource_id": DEFAULT_RESOURCE,
+        "enable_punc": "true",
+        "enable_itn": "true",
+        "max_seconds": "120",
+    },
+    "audio": {
+        "source": "",
+    },
+}
+
+
+def load_config() -> dict:
+    """读 ~/.config/doubao-voice/config.ini，缺省值兜底。"""
+    cfg = {section: dict(values) for section, values in DEFAULTS.items()}
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(CONFIG_PATH, encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        log.warning("配置文件解析失败，使用默认值: %s", CONFIG_PATH)
+        return cfg
+    for section in parser.sections():
+        cfg.setdefault(section, {}).update(dict(parser.items(section)))
+    return cfg
+
+
+def as_bool(value: str, default: bool = True) -> bool:
+    if value is None or value == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def socket_path() -> str:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return os.path.join(runtime, "doubao-voice.sock")
+    return f"/tmp/doubao-voice-{os.getuid()}.sock"
+
+
+def load_api_key() -> str:
+    key = os.environ.get("DOUBAO_API_KEY", "").strip()
+    if key:
+        return key
+    for path in (
+        os.path.expanduser("~/.doubao.env"),
+        os.path.expanduser("~/.config/doubao-voice/.key"),
+    ):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line.startswith("api_key="):
+                        return line.split("=", 1)[1].strip().strip("'\"")
+        except FileNotFoundError:
+            continue
+    raise SystemExit("找不到 api_key：请设置 DOUBAO_API_KEY 或写入 ~/.doubao.env")
+
+
+def peak_of(chunk: bytes) -> int:
+    samples = array.array("h")
+    samples.frombytes(chunk[: len(chunk) // 2 * 2])
+    if not samples:
+        return 0
+    return max(abs(x) for x in samples)
+
+
+class Daemon:
+    def __init__(self, api_key: str, cfg: dict) -> None:
+        self.api_key = api_key
+        self.cfg = cfg
+        self.writer: asyncio.StreamWriter | None = None
+        self.clients: set[asyncio.StreamWriter] = set()
+        self.watchers: set[asyncio.StreamWriter] = set()
+        self.session_task: asyncio.Task | None = None
+        self.stop_evt = asyncio.Event()
+        self.cancel_requested = False
+        self.wav_path: str | None = None
+
+    # ---------- IPC ----------
+    def emit(self, line: str, only_watchers: bool = False) -> None:
+        """广播给所有连着的人：控制端（插件）+ 观察端（指示器）。
+
+        only_watchers=True 时只发给指示器——插件那侧把未知消息当错误处理，
+        所以 L（电平）这类只对 UI 有意义的消息不能发给它。
+        """
+        data = (line + "\n").encode()
+        targets = list(self.watchers) if only_watchers else list(self.clients)
+        for target in targets:
+            if target.is_closing():
+                self.clients.discard(target)
+                continue
+            try:
+                target.write(data)
+            except Exception:  # noqa: BLE001
+                self.clients.discard(target)
+
+    async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        log.info("客户端接入 %s", writer.get_extra_info("peername"))
+        self.clients.add(writer)
+        self.writer = writer
+        watching = False
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                cmd = line.decode(errors="ignore").strip().upper()
+                if cmd == "WATCH":
+                    watching = True
+                    self.watchers.add(writer)
+                    log.info("指示器接入（观察模式）")
+                    continue
+                if cmd == "START":
+                    if self.session_task and not self.session_task.done():
+                        self.emit("E busy")
+                        continue
+                    self.stop_evt.clear()
+                    self.cancel_requested = False
+                    self.session_task = asyncio.create_task(self.run_session(self.wav_path))
+                elif cmd == "STOP":
+                    self.stop_evt.set()
+                elif cmd == "CANCEL":
+                    self.cancel_requested = True
+                    self.stop_evt.set()
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        finally:
+            self.clients.discard(writer)
+            self.watchers.discard(writer)
+            if self.writer is writer:
+                self.writer = None
+                if self.session_task and not self.session_task.done():
+                    self.cancel_requested = True
+                    self.stop_evt.set()
+            if not watching:
+                log.info("客户端断开")
+            writer.close()
+
+    # ---------- 会话 ----------
+    async def run_session(self, wav_path: str | None = None) -> None:
+        proc = None
+        asr = None
+        audio_cfg = self.cfg.get("audio", {})
+        asr_cfg = self.cfg.get("asr", {})
+        try:
+            if wav_path:
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-v", "quiet", "-i", wav_path,
+                    "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "16000", "-",
+                    stdout=asyncio.subprocess.PIPE,
+                )
+            else:
+                cmd = ["pw-record", "--raw", "--format", "s16", "--rate", "16000", "--channels", "1"]
+                source = (audio_cfg.get("source") or "").strip()
+                if source:
+                    cmd += ["--target", source]
+                cmd.append("-")
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.PIPE
+                )
+
+            def on_partial(text: str) -> None:
+                log.info("中间结果: %s", text)
+                self.emit(f"P {text}")
+
+            asr = VolcStreamingASR(
+                self.api_key,
+                resource_id=asr_cfg.get("resource_id", DEFAULT_RESOURCE),
+                enable_punc=as_bool(asr_cfg.get("enable_punc"), True),
+                enable_itn=as_bool(asr_cfg.get("enable_itn"), True),
+                on_partial=on_partial,
+            )
+            await asr.open()
+            self.emit("S")
+
+            max_chunks = max(1, int(float(asr_cfg.get("max_seconds", 120)) * 10))
+            chunks = 0
+            while not self.stop_evt.is_set():
+                chunk = await proc.stdout.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                await asr.send_audio(chunk)
+                chunks += 1
+                if chunks % 2 == 0:
+                    level = min(100, int(peak_of(chunk) / 80))
+                    self.emit(f"L {level}", only_watchers=True)
+                if chunks >= max_chunks:
+                    log.info("达到时长上限 %.0fs，自动收尾", chunks / 10)
+                    break
+
+            if self.cancel_requested:
+                log.info("会话取消")
+                return
+
+            text = await asr.finish()
+            if asr.error:
+                log.warning("ASR 报错: %s", asr.error)
+                self.emit(f"E {asr.error}")
+            else:
+                log.info("识别结果: %s", text)
+                self.emit(f"F {text}")
+        except Exception as exc:  # noqa: BLE001
+            log.exception("会话失败")
+            self.emit(f"E {type(exc).__name__}: {exc}")
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), 1)
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if asr is not None:
+                await asr.close()
+
+    async def serve(self, wav_path: str | None = None) -> None:
+        path = socket_path()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        self.wav_path = wav_path
+        if wav_path:
+            log.info("测试模式：用 %s 代替麦克风", wav_path)
+        server = await asyncio.start_unix_server(self.handle_client, path=path)
+        os.chmod(path, 0o600)
+        log.info("监听 %s", path)
+        async with server:
+            await server.serve_forever()
+
+
+async def main_async(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    if args.resource:
+        cfg.setdefault("asr", {})["resource_id"] = args.resource
+    daemon = Daemon(load_api_key(), cfg)
+    if args.record:
+        daemon.stop_evt.clear()
+        task = asyncio.create_task(daemon.run_session())
+        await asyncio.sleep(args.record)
+        daemon.stop_evt.set()
+        await task
+        return
+    await daemon.serve(args.wav)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--resource", help="覆盖配置文件里的 resource_id")
+    ap.add_argument("--wav", help="用音频文件代替麦克风（调试用）")
+    ap.add_argument("--record", type=float, help="录 N 秒后出结果（自测用）")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    loop = asyncio.new_event_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, loop.stop)
+    try:
+        loop.run_until_complete(main_async(args))
+    finally:
+        loop.close()
+
+
+if __name__ == "__main__":
+    main()

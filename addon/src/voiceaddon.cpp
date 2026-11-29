@@ -1,0 +1,380 @@
+/*
+ * doubao-voice —— fcitx5 语音输入插件。
+ *
+ * 不是"另一个输入法"，而是常驻模块：在 PreInputMethod 阶段旁听按键，
+ * 因此不用切输入法，囧月拼音照常工作。按住触发键说话，松开上屏。
+ */
+
+#include <fcitx/addonfactory.h>
+#include <fcitx/addoninstance.h>
+#include <fcitx/addonmanager.h>
+#include <fcitx/event.h>
+#include <fcitx/inputcontext.h>
+#include <fcitx/inputpanel.h>
+#include <fcitx/instance.h>
+
+#include <fcitx-utils/event.h>
+#include <fcitx-utils/eventloopinterface.h>
+#include <fcitx-utils/keysym.h>
+
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+
+#ifndef VOXD_PATH
+#define VOXD_PATH "voxd.py"
+#endif
+
+namespace {
+
+constexpr const char *kSocketName = "doubao-voice.sock";
+
+std::string configDir() {
+    const char *home = std::getenv("HOME");
+    return std::string(home ? home : "/tmp") + "/.config/doubao-voice";
+}
+
+std::string runtimeDir() {
+    const char *runtime = std::getenv("XDG_RUNTIME_DIR");
+    return runtime && *runtime ? std::string(runtime) : std::string("/tmp");
+}
+
+std::string socketPath() { return runtimeDir() + "/" + kSocketName; }
+
+std::string runtimeLogPath() { return runtimeDir() + "/doubao-voice.log"; }
+
+// 触发键：~/.config/doubao-voice/key
+fcitx::KeySym triggerSym() {
+    static const struct {
+        const char *name;
+        fcitx::KeySym sym;
+    } table[] = {
+        {"Super_R", FcitxKey_Super_R},     {"Super_L", FcitxKey_Super_L},
+        {"Control_R", FcitxKey_Control_R}, {"Control_L", FcitxKey_Control_L},
+        {"Alt_R", FcitxKey_Alt_R},         {"Menu", FcitxKey_Menu},
+        {"F9", FcitxKey_F9},               {"F8", FcitxKey_F8},
+    };
+    std::ifstream in(configDir() + "/key");
+    std::string name;
+    if (in >> name) {
+        for (const auto &item : table) {
+            if (name == item.name) {
+                return item.sym;
+            }
+        }
+    }
+    return FcitxKey_Super_R;
+}
+
+bool debugEnabled() {
+    struct stat st {};
+    return ::stat((configDir() + "/debug").c_str(), &st) == 0;
+}
+
+void debugLog(const std::string &line) {
+    if (!debugEnabled()) {
+        return;
+    }
+    if (FILE *fp = std::fopen((runtimeLogPath() + ".keys").c_str(), "a")) {
+        std::fprintf(fp, "%s\n", line.c_str());
+        std::fclose(fp);
+    }
+}
+
+class VoiceAddon final : public fcitx::AddonInstance {
+public:
+    explicit VoiceAddon(fcitx::Instance *instance) : instance_(instance) {
+        handler_ = instance_->watchEvent(
+            fcitx::EventType::InputContextKeyEvent,
+            fcitx::EventWatcherPhase::PreInputMethod,
+            [this](fcitx::Event &event) { handleKey(event); });
+    }
+
+    ~VoiceAddon() override {
+        detachSocket();
+        ic_ = nullptr;
+    }
+
+private:
+    void handleKey(fcitx::Event &event) {
+        auto &keyEvent = static_cast<fcitx::KeyEvent &>(event);
+        const auto sym = keyEvent.key().sym();
+        const bool release = keyEvent.isRelease();
+
+        if (debugEnabled()) {
+            debugLog("key sym=" + std::to_string(static_cast<unsigned>(sym)) +
+                     " release=" + (release ? "1" : "0") +
+                     " listening=" + (listening_ ? "1" : "0"));
+        }
+
+        if (!release) {
+            if (sym == triggerSym() && !listening_) {
+                startListening(keyEvent.inputContext());
+                keyEvent.filter();
+            }
+            return;
+        }
+
+        // 松手即收尾。不比对 sym：部分前端在 release 上给的 sym 并不稳定。
+        if (listening_) {
+            stopListening();
+            keyEvent.filter();
+        }
+    }
+
+    void startListening(fcitx::InputContext *ic) {
+        if (ic == nullptr) {
+            return;
+        }
+        ic_ = ic;
+        listening_ = true;
+        partial_.clear();
+        debugLog("start");
+
+        if (!connectDaemon()) {
+            debugLog("start failed: no daemon");
+            listening_ = false;
+            ic_ = nullptr;
+            clearPreedit();
+            return;
+        }
+        sendLine("START");
+        attachSocket();
+    }
+
+    void stopListening() {
+        listening_ = false;
+        debugLog("stop");
+        if (fd_ >= 0) {
+            sendLine("STOP");
+        }
+    }
+
+    void finishSession() {
+        detachSocket();
+        if (ic_) {
+            clearPreedit();
+        }
+        ic_ = nullptr;
+        partial_.clear();
+        listening_ = false;
+    }
+
+    // ---- 守护进程 ----
+    bool tryConnect() {
+        const std::string path = socketPath();
+        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) {
+            return false;
+        }
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+        if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+            ::close(fd);
+            return false;
+        }
+        fd_ = fd;
+        inbuf_.clear();
+        return true;
+    }
+
+    bool connectDaemon() {
+        if (fd_ >= 0) {
+            return true;
+        }
+        if (tryConnect()) {
+            return true;
+        }
+        // 连不上：可能是上一次留下的死 socket，删掉再拉起守护进程。
+        ::unlink(socketPath().c_str());
+        if (!spawnDaemon()) {
+            return false;
+        }
+        for (int i = 0; i < 50; ++i) {
+            ::usleep(100 * 1000);
+            if (tryConnect()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool spawnDaemon() {
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            return false;
+        }
+        if (pid == 0) {
+            ::setsid();
+            int logFd = ::open(runtimeLogPath().c_str(),
+                               O_WRONLY | O_CREAT | O_APPEND, 0600);
+            if (logFd >= 0) {
+                ::dup2(logFd, STDOUT_FILENO);
+                ::dup2(logFd, STDERR_FILENO);
+                if (logFd > STDERR_FILENO) {
+                    ::close(logFd);
+                }
+            }
+            ::execlp("python3", "python3", VOXD_PATH, nullptr);
+            ::_exit(127);
+        }
+        return true;
+    }
+
+    void attachSocket() {
+        if (fd_ < 0 || io_) {
+            return;
+        }
+        io_ = instance_->eventLoop().addIOEvent(
+            fd_, fcitx::IOEventFlag::In,
+            [this](fcitx::EventSourceIO *, int, fcitx::IOEventFlags) {
+                return onReadable();
+            });
+    }
+
+    void detachSocket() {
+        io_.reset();
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+        inbuf_.clear();
+    }
+
+    bool onReadable() {
+        char buf[4096];
+        for (;;) {
+            ssize_t n = ::read(fd_, buf, sizeof(buf));
+            if (n > 0) {
+                inbuf_.append(buf, static_cast<size_t>(n));
+                continue;
+            }
+            if (n == 0) {
+                onDaemonClosed();
+                return false;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            onDaemonClosed();
+            return false;
+        }
+        handleLines();
+        return true;
+    }
+
+    void handleLines() {
+        size_t pos;
+        while ((pos = inbuf_.find('\n')) != std::string::npos) {
+            std::string line = inbuf_.substr(0, pos);
+            inbuf_.erase(0, pos + 1);
+            if (line.empty()) {
+                continue;
+            }
+            const char tag = line[0];
+            const std::string body =
+                line.size() > 2 ? line.substr(2) : std::string();
+            switch (tag) {
+            case 'S':
+                // 不在输入框里写任何提示文字，状态交给悬浮指示器。
+                break;
+            case 'P':
+                if (!body.empty()) {
+                    partial_ = body;
+                    setPreedit(body);
+                }
+                break;
+            case 'F':
+                debugLog("final: " + body);
+                if (ic_ && !body.empty()) {
+                    ic_->commitString(body);
+                }
+                finishSession();
+                break;
+            case 'E':
+                debugLog("error line: " + line);
+                finishSession();
+                break;
+            default:
+                // 未知消息直接忽略，绝不能因为一条 UI 消息把会话打断。
+                break;
+            }
+            if (fd_ < 0) {
+                break;
+            }
+        }
+    }
+
+    void onDaemonClosed() {
+        if (ic_ && !partial_.empty()) {
+            ic_->commitString(partial_);
+        }
+        finishSession();
+    }
+
+    bool sendLine(const std::string &line) {
+        if (fd_ < 0) {
+            return false;
+        }
+        const std::string data = line + "\n";
+        size_t off = 0;
+        while (off < data.size()) {
+            ssize_t n = ::write(fd_, data.data() + off, data.size() - off);
+            if (n <= 0) {
+                return false;
+            }
+            off += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    void setPreedit(const std::string &text) {
+        if (ic_ == nullptr || !ic_->hasFocus()) {
+            return;
+        }
+        fcitx::Text preedit;
+        preedit.append(text);
+        ic_->inputPanel().setClientPreedit(preedit);
+        ic_->updatePreedit();
+    }
+
+    void clearPreedit() {
+        if (ic_ == nullptr) {
+            return;
+        }
+        ic_->inputPanel().reset();
+        ic_->updatePreedit();
+    }
+
+    fcitx::Instance *instance_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> handler_;
+    std::unique_ptr<fcitx::EventSourceIO> io_;
+    int fd_ = -1;
+    std::string inbuf_;
+    std::string partial_;
+    fcitx::InputContext *ic_ = nullptr;
+    bool listening_ = false;
+};
+
+class VoiceAddonFactory final : public fcitx::AddonFactory {
+public:
+    fcitx::AddonInstance *create(fcitx::AddonManager *manager) override {
+        return new VoiceAddon(manager->instance());
+    }
+};
+
+} // namespace
+
+FCITX_ADDON_FACTORY(VoiceAddonFactory);

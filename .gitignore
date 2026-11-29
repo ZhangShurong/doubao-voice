@@ -1,0 +1,11 @@
+# 构建产物
+addon/build/
+.deps/
+
+# Python
+__pycache__/
+*.pyc
+
+# 编辑器
+.vscode/
+*.swp

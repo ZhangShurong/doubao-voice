@@ -1,0 +1,129 @@
+# doubao-voice
+
+Linux 上的「豆包输入法」式语音输入：**按住右 Win 说话，松手文字落到光标处**。
+
+不需要切换输入法——囧月拼音、Rime、英文键盘照常工作；不碰剪贴板、不模拟按键、不需要 root。
+
+```
+按住右 Win ──► 麦克风 ──► 豆包流式 ASR ──► fcitx5 提交到焦点窗口
+                    └──► 屏幕底部悬浮指示器（电平 / 计时 / 状态）
+```
+
+## 特性
+
+- **按住说话**：`PreInputMethod` 阶段旁听按键，只在按住时接管，不干扰正在用的输入法
+- **光标处实时上屏**：用 client preedit，边说边出字，松手定稿
+- **长句累积**：豆包返回的 `text` 是滑动窗口，这里按 `utterances[].start_time` 自行累积，长句不会被截断
+- **悬浮指示器**：底部胶囊，音量条 + 计时 + 「✓ 已输入」，鼠标可穿透
+- **配置化**：资源 ID、标点、ITN、最长时长、麦克风源、触发键
+
+## 依赖
+
+- Fedora / KDE Plasma（Wayland）
+- `fcitx5` 正在运行
+- `python3`、`python3-websockets`（`pip install --user websockets`）
+- `pipewire`（`pw-record`）、`ffmpeg`
+- 编译插件：`cmake`、`gcc-c++`，以及 fcitx5 头文件
+  （没有 `fcitx5-devel` 时安装脚本会自动 `dnf download` 解包，不需要 sudo）
+
+## 安装
+
+```bash
+cd ~/Projects/doubao-voice
+./install.sh
+```
+
+装完之后**重启 fcitx5**（KDE 下注销重登最省事），让插件二进制被重新加载。
+指示器会在下次登录时自启；想立刻看到：
+
+```bash
+env GDK_BACKEND=x11 python3 ~/.local/lib/doubao-voice/indicator.py &
+```
+
+API Key 放在 `~/.doubao.env`：
+
+```
+api_key=xxxx
+```
+
+## 使用
+
+1. 光标点进任意输入框
+2. 按住右 Win，说话
+3. 松开，整段文字上屏
+
+## 配置
+
+`~/.config/doubao-voice/config.ini`：
+
+```ini
+[asr]
+resource_id = volc.seedasr.sauc.duration
+enable_punc = true
+enable_itn = true
+max_seconds = 120
+
+[audio]
+source =        ; 留空跟随系统默认输入设备
+```
+
+改完 `systemctl --user restart doubao-voice`，不用动插件。
+
+触发键写在 `~/.config/doubao-voice/key`，可选值：
+`Super_R`（默认）、`Super_L`、`Control_R`、`Control_L`、`Alt_R`、`Menu`、`F9`、`F8`。
+生效需要重启 fcitx5。
+
+## 目录结构
+
+```
+daemon/voxd.py        守护进程：收音 + ASR + Unix socket 广播
+daemon/volc_asr.py    豆包流式 ASR 协议实现（二进制帧 + gzip）
+daemon/indicator.py   悬浮指示器（GTK3 + XWayland 绝对定位）
+addon/                fcitx5 插件（C++）
+install.sh            安装到 ~/.local
+uninstall.sh          卸载
+```
+
+## 几个关键设计
+
+**为什么是 fcitx5 插件，而不是独立程序。**
+Wayland 下没有通用的「向焦点窗口输入文字」接口：没有 `zwp_virtual_keyboard`（KWin 不实现），
+XTEST 只对 XWayland 里的 X11 窗口有效，模拟按键要 root 或 `input` 组。
+fcitx5 插件可以拿到 `InputContext` 并直接 `commitString()`，是唯一干净的路子。
+
+**为什么不注册成输入法。**
+注册成输入法就得切过去，用户的中文输入会中断。这里用 `EventWatcherPhase::PreInputMethod`
+旁听按键，只在按住触发键时插手。
+
+**为什么指示器走 XWayland。**
+Wayland 客户端不能自己决定窗口位置；走 XWayland 才能 `move()` 到底部居中。
+需要 `GDK_BACKEND=x11`。
+
+**为什么 socket 必须非阻塞。**
+插件在 fcitx5 的事件循环里跑，`read()` 一旦阻塞，整个输入法就卡死。
+
+## 排障
+
+```bash
+systemctl --user status doubao-voice      # 守护进程
+journalctl --user -u doubao-voice -f      # 识别过程
+tail -f /run/user/$(id -u)/doubao-voice.log.keys   # 插件按键/会话日志
+```
+
+- 出现「听写中」但没字：先看守护进程日志有没有 `中间结果`
+- 按了没反应：确认启动器快捷键没有占用 `Meta`（系统设置 → 快捷键 → 激活应用程序启动器）
+- 指示器不显示：确认 `GDK_BACKEND=x11` 且 XWayland 在跑
+
+## 已知限制
+
+- 只在 Fedora 45 / KDE Plasma 6 Wayland 上验证过
+- 依赖 KDE 的 `Meta` 键未被全局快捷键占用（默认的「激活应用程序启动器」会抢）
+- 指示灯/胶囊不跟随多显示器主屏变化
+- 识别依赖网络与豆包 API 额度
+
+## Roadmap
+
+- [ ] 口语转书面（LLM 润色）
+- [ ] 热词 / 替换词
+- [ ] 多显示器与 HiDPI 适配
+- [ ] 无网时的本地 whisper 兜底
