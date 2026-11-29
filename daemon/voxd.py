@@ -84,6 +84,20 @@ def socket_path() -> str:
     return f"/tmp/doubao-voice-{os.getuid()}.sock"
 
 
+def load_dotenv(path: str = "~/.doubao.env") -> None:
+    """把 ~/.doubao.env 里的 KEY=VALUE 灌进环境变量（已有的不覆盖）。"""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, value = line.split("=", 1)
+                os.environ.setdefault(name.strip(), value.strip().strip("'\""))
+    except FileNotFoundError:
+        pass
+
+
 def load_api_key() -> str:
     key = os.environ.get("DOUBAO_API_KEY", "").strip()
     if key:
@@ -299,7 +313,11 @@ class Daemon:
 
 
 async def main_async(args: argparse.Namespace) -> None:
+    load_dotenv()
     cfg = load_config()
+    llm = cfg.get("llm", {})
+    if str(llm.get("enabled", "false")).lower() in ("1", "true", "yes", "on"):
+        log.info("润色已启用: %s", llm.get("model") or "(未配置 model)")
     if args.resource:
         cfg.setdefault("asr", {})["resource_id"] = args.resource
     daemon = Daemon(load_api_key(), cfg)

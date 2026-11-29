@@ -124,6 +124,14 @@ private:
         const auto sym = keyEvent.key().sym();
         const bool release = keyEvent.isRelease();
 
+        // 等润色结果的窗口里用户只要敲了键，就放弃替换，免得删掉他新打的字
+        if (waitingReplace_) {
+            waitingReplace_ = false;
+            userTyped_ = true;
+            finishSession();
+            return;
+        }
+
         if (debugEnabled()) {
             debugLog("key sym=" + std::to_string(static_cast<unsigned>(sym)) +
                      " release=" + (release ? "1" : "0") +
@@ -186,6 +194,8 @@ private:
         ic_ = nullptr;
         partial_.clear();
         lastLen_ = 0;
+        waitingReplace_ = false;
+        userTyped_ = false;
         listening_ = false;
     }
 
@@ -339,7 +349,9 @@ private:
                     ic_->commitString(body);
                     partial_.clear();
                     lastLen_ = utf8Length(body);
-                    scheduleClose(3000);
+                    waitingReplace_ = true;
+                    userTyped_ = false;
+                    scheduleClose(5000);
                 } else {
                     finishSession();
                 }
@@ -347,10 +359,11 @@ private:
             case 'R':
                 // 润色结果迟到：删掉刚提交的那段再写新的；不支持就保留原文
                 debugLog("replace: " + body);
-                if (canReplace() && !body.empty()) {
+                if (!userTyped_ && canReplace() && !body.empty()) {
                     ic_->deleteSurroundingText(-static_cast<int>(lastLen_), lastLen_);
                     ic_->commitString(body);
                     lastLen_ = utf8Length(body);
+                    waitingReplace_ = false;
                     scheduleClose(600);
                 }
                 break;
@@ -418,6 +431,8 @@ private:
     fcitx::InputContext *ic_ = nullptr;
     bool listening_ = false;
     size_t lastLen_ = 0;
+    bool waitingReplace_ = false;
+    bool userTyped_ = false;
     std::unique_ptr<fcitx::EventSourceTime> closeTimer_;
 };
 

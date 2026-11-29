@@ -82,8 +82,9 @@ def looks_oral(text: str) -> bool:
 # ---------------- LLM 润色（OpenAI 兼容协议）----------------
 
 SYSTEM_PROMPT = (
-    "你是语音输入法的后处理。把用户口述的文字整理成通顺的书面中文："
+    "你是语音输入法的后处理。把用户口述的文字整理成通顺、自然的书面表达："
     "删掉语气词和口头赘语、合并重复、补全标点、适当分句。"
+    "保持原说话人的口吻和第一人称，不要变成公文腔或客服腔。"
     "只能删除和调整，绝对不许新增原文没有的信息，不许改变原意。"
     "不要解释，不要加引号，直接输出整理后的文字。"
 )
@@ -108,6 +109,8 @@ def _chat(messages: list[dict], conf: dict, api_key: str) -> str:
             "messages": messages,
             "temperature": 0.2,
             "max_tokens": 800,
+            # seed 系列默认会先吐思考链，输入法场景必须关掉
+            "thinking": {"type": "disabled"},
         }
     ).encode()
     request = urllib.request.Request(
