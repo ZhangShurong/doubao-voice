@@ -15,6 +15,7 @@ Linux 上的「豆包输入法」式语音输入：**按住右 Win 说话，松�
 - **光标处实时上屏**：用 client preedit，边说边出字，松手定稿
 - **长句累积**：豆包返回的 `text` 是滑动窗口，这里按 `utterances[].start_time` 自行累积，长句不会被截断
 - **悬浮指示器**：吸底细波形 + 计时，鼠标可穿透；跟随鼠标所在显示器，按物理 DPI 自动缩放
+- **边说边出字**：流式中间结果直接作为预编辑画在光标处，松手后定稿
 - **规则清洗**：删句首语气词、合并重复词，零延迟，不改变原意
 - **异步润色**：先上屏原始文字，LLM 结果回来后在原位替换（失败就保留原文）
 - **配置化**：资源 ID、标点、ITN、最长时长、麦克风源、触发键、LLM
@@ -64,9 +65,14 @@ resource_id = volc.seedasr.sauc.duration
 enable_punc = true
 enable_itn = true
 max_seconds = 120
+end_window_size = 700   ; 停顿超过这个毫秒数才断句，调大可以少插句号
 
 [audio]
-source =        ; 留空跟随系统默认输入设备
+source =                ; 留空跟随系统默认输入设备
+
+[llm]
+enabled = true
+model = doubao-seed-2-1-lite-260915
 ```
 
 改完 `systemctl --user restart doubao-voice`，不用动插件。
@@ -80,13 +86,13 @@ source =        ; 留空跟随系统默认输入设备
 两层，规则在前、模型在后：
 
 1. **规则清洗**（默认开启，零延迟）：删句首「嗯/呃/那个/就是说」、合并重复词、去中英夹缝空格
-2. **异步润色**（默认关闭）：原文先上屏，LLM 结果回来后再把刚才那段替换掉
+2. **润色**（默认开启，lite 模型约 1 秒）：预编辑先显示识别结果，润色回来后**一次性提交**最终文本——全程不做删除/替换，避免客户端不支持 surrounding text 时重复上屏
 
 ```ini
 [llm]
 enabled = true
 base_url = https://ark.cn-beijing.volces.com/api/v3
-model = doubao-seed-1-6-flash-250828
+model = doubao-seed-2-1-lite-260915
 api_key_env = ARK_API_KEY
 timeout = 3
 min_chars = 8
@@ -96,12 +102,11 @@ key 放在环境变量里（默认 `ARK_API_KEY`），任何 OpenAI 兼容接口
 
 几个安全阀：
 
-- 只在客户端声明支持 `SurroundingText` 时才替换，否则保留原文
-- 输出长度必须在原文 0.45~1.15 倍之间，否则丢弃
-- 单次替换上限 200 字，防止误删上下文
+- 输出长度必须在原文 0.45~1.15 倍之间，否则丢弃，用原文
 - 超时（默认 5s）直接放弃，不上屏错误内容
-- 润色期间用户只要敲了键，就放弃替换（避免删掉他新打的字）
+- 短句（默认 <12 字且规则无改动）跳过润色，直接上屏
 - 调用 seed 系列模型时自动关掉思考链（`thinking: disabled`），否则会先吐几百字推理
+- 插件不持有裸 `InputContext` 指针，用 `TrackableObjectReference` 防止窗口销毁后野指针
 
 ## 目录结构
 
@@ -150,6 +155,8 @@ tail -f /run/user/$(id -u)/doubao-voice.log.keys   # 插件按键/会话日志
 - 只在 Fedora 45 / KDE Plasma 6 Wayland 上验证过
 - 依赖 KDE 的 `Meta` 键未被全局快捷键占用（默认的「激活应用程序启动器」会抢）
 - 指示器按「鼠标所在显示器」判断位置，而不是光标所在窗口；鼠标在另一块屏上时会跑偏
+- 终端（Yakuake、Konsole）对预编辑的支持较弱，通常只能看到最终提交的文字
+- 蓝牙耳机的麦克风识别率明显低于内置麦，可在 `[audio] source` 指定设备
 - 识别依赖网络与豆包 API 额度
 
 ## Roadmap
