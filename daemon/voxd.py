@@ -26,12 +26,15 @@ import signal
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from refine import clean as clean_text, refine as llm_refine  # noqa: E402
 from volc_asr import DEFAULT_RESOURCE, VolcStreamingASR  # noqa: E402
 
 log = logging.getLogger("voxd")
 
 CHUNK_BYTES = 3200  # 100ms @ 16kHz mono s16le
-CONFIG_PATH = os.path.expanduser("~/.config/doubao-voice/config.ini")
+CONFIG_PATH = os.environ.get(
+    "VOX_CONFIG", os.path.expanduser("~/.config/doubao-voice/config.ini")
+)
 
 DEFAULTS = {
     "asr": {
@@ -42,6 +45,14 @@ DEFAULTS = {
     },
     "audio": {
         "source": "",
+    },
+    "llm": {
+        "enabled": "false",
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "model": "",
+        "api_key_env": "ARK_API_KEY",
+        "timeout": "3",
+        "min_chars": "8",
     },
 }
 
@@ -216,6 +227,9 @@ class Daemon:
                 if not chunk:
                     break
                 await asr.send_audio(chunk)
+                if wav_path:
+                    # 文件比实时快得多，故意放慢，模拟真实麦克风
+                    await asyncio.sleep(0.1)
                 chunks += 1
                 if chunks % 2 == 0:
                     level = min(100, int(peak_of(chunk) / 80))
@@ -232,9 +246,26 @@ class Daemon:
             if asr.error:
                 log.warning("ASR 报错: %s", asr.error)
                 self.emit(f"E {asr.error}")
-            else:
-                log.info("识别结果: %s", text)
-                self.emit(f"F {text}")
+                return
+
+            text = clean_text(text)
+            log.info("识别结果: %s", text)
+            self.emit(f"F {text}")
+
+            # 先让麦克风停下，再做可能较慢的润色
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), 1)
+                except Exception:  # noqa: BLE001
+                    pass
+                proc = None
+
+            loop = asyncio.get_running_loop()
+            refined = await loop.run_in_executor(None, llm_refine, text, self.cfg)
+            if refined and refined != text:
+                log.info("润色结果: %s", refined)
+                self.emit(f"R {refined}")
         except Exception as exc:  # noqa: BLE001
             log.exception("会话失败")
             self.emit(f"E {type(exc).__name__}: {exc}")

@@ -54,6 +54,7 @@ cmake --build "${BUILD}" -j"$(nproc)" >/dev/null
 info "安装到 ${LIBDIR}"
 install -d "${LIBDIR}" "${APPDIR}" "${UNITDIR}" "${AUTOSTART}" "${CONFDIR}"
 install -m 0644 "${SRC_DIR}/daemon/volc_asr.py" "${LIBDIR}/volc_asr.py"
+install -m 0644 "${SRC_DIR}/daemon/refine.py" "${LIBDIR}/refine.py"
 install -m 0755 "${SRC_DIR}/daemon/voxd.py" "${LIBDIR}/voxd.py"
 install -m 0755 "${SRC_DIR}/daemon/indicator.py" "${LIBDIR}/indicator.py"
 install -m 0755 "${BUILD}/libdoubao-voice.so" "${LIBDIR}/libdoubao-voice.so"

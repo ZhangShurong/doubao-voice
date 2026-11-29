@@ -15,7 +15,9 @@ Linux 上的「豆包输入法」式语音输入：**按住右 Win 说话，松�
 - **光标处实时上屏**：用 client preedit，边说边出字，松手定稿
 - **长句累积**：豆包返回的 `text` 是滑动窗口，这里按 `utterances[].start_time` 自行累积，长句不会被截断
 - **悬浮指示器**：底部胶囊，音量条 + 计时 + 「✓ 已输入」，鼠标可穿透
-- **配置化**：资源 ID、标点、ITN、最长时长、麦克风源、触发键
+- **规则清洗**：删句首语气词、合并重复词，零延迟，不改变原意
+- **异步润色**：先上屏原始文字，LLM 结果回来后在原位替换（失败就保留原文）
+- **配置化**：资源 ID、标点、ITN、最长时长、麦克风源、触发键、LLM
 
 ## 依赖
 
@@ -73,12 +75,39 @@ source =        ; 留空跟随系统默认输入设备
 `Super_R`（默认）、`Super_L`、`Control_R`、`Control_L`、`Alt_R`、`Menu`、`F9`、`F8`。
 生效需要重启 fcitx5。
 
+## 润色
+
+两层，规则在前、模型在后：
+
+1. **规则清洗**（默认开启，零延迟）：删句首「嗯/呃/那个/就是说」、合并重复词、去中英夹缝空格
+2. **异步润色**（默认关闭）：原文先上屏，LLM 结果回来后再把刚才那段替换掉
+
+```ini
+[llm]
+enabled = true
+base_url = https://ark.cn-beijing.volces.com/api/v3
+model = doubao-seed-1-6-flash-250828
+api_key_env = ARK_API_KEY
+timeout = 3
+min_chars = 8
+```
+
+key 放在环境变量里（默认 `ARK_API_KEY`），任何 OpenAI 兼容接口都能接。
+
+几个安全阀：
+
+- 只在客户端声明支持 `SurroundingText` 时才替换，否则保留原文
+- 输出长度必须在原文 0.45~1.15 倍之间，否则丢弃
+- 单次替换上限 200 字，防止误删上下文
+- 超时（默认 3s）直接放弃，不上屏错误内容
+
 ## 目录结构
 
 ```
 daemon/voxd.py        守护进程：收音 + ASR + Unix socket 广播
 daemon/volc_asr.py    豆包流式 ASR 协议实现（二进制帧 + gzip）
 daemon/indicator.py   悬浮指示器（GTK3 + XWayland 绝对定位）
+daemon/refine.py      规则清洗 + OpenAI 兼容的润色调用
 addon/                fcitx5 插件（C++）
 install.sh            安装到 ~/.local
 uninstall.sh          卸载

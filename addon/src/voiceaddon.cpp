@@ -26,6 +26,8 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdint>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -75,6 +77,16 @@ fcitx::KeySym triggerSym() {
         }
     }
     return FcitxKey_Super_R;
+}
+
+size_t utf8Length(const std::string &text) {
+    size_t count = 0;
+    for (unsigned char ch : text) {
+        if ((ch & 0xC0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 bool debugEnabled() {
@@ -137,6 +149,10 @@ private:
         if (ic == nullptr) {
             return;
         }
+        if (closeTimer_) {
+            closeTimer_.reset();
+            finishSession();
+        }
         ic_ = ic;
         listening_ = true;
         partial_.clear();
@@ -162,13 +178,34 @@ private:
     }
 
     void finishSession() {
+        closeTimer_.reset();
         detachSocket();
         if (ic_) {
             clearPreedit();
         }
         ic_ = nullptr;
         partial_.clear();
+        lastLen_ = 0;
         listening_ = false;
+    }
+
+    // 提交后留一小段窗口，等润色结果回来做替换
+    void scheduleClose(int milliseconds) {
+        closeTimer_.reset();
+        closeTimer_ = instance_->eventLoop().addTimeEvent(
+            CLOCK_MONOTONIC,
+            fcitx::now(CLOCK_MONOTONIC) + static_cast<uint64_t>(milliseconds) * 1000ULL,
+            0,
+            [this](fcitx::EventSourceTime *, uint64_t) {
+                finishSession();
+                return false;
+            });
+    }
+
+    bool canReplace() const {
+        // 只替换"刚才这一句"，长度异常就放弃，避免误删上下文
+        return ic_ != nullptr && ic_->hasFocus() && lastLen_ > 0 && lastLen_ <= 200 &&
+               ic_->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText);
     }
 
     // ---- 守护进程 ----
@@ -300,8 +337,22 @@ private:
                 debugLog("final: " + body);
                 if (ic_ && !body.empty()) {
                     ic_->commitString(body);
+                    partial_.clear();
+                    lastLen_ = utf8Length(body);
+                    scheduleClose(3000);
+                } else {
+                    finishSession();
                 }
-                finishSession();
+                break;
+            case 'R':
+                // 润色结果迟到：删掉刚提交的那段再写新的；不支持就保留原文
+                debugLog("replace: " + body);
+                if (canReplace() && !body.empty()) {
+                    ic_->deleteSurroundingText(-static_cast<int>(lastLen_), lastLen_);
+                    ic_->commitString(body);
+                    lastLen_ = utf8Length(body);
+                    scheduleClose(600);
+                }
                 break;
             case 'E':
                 debugLog("error line: " + line);
@@ -318,7 +369,7 @@ private:
     }
 
     void onDaemonClosed() {
-        if (ic_ && !partial_.empty()) {
+        if (listening_ && ic_ && !partial_.empty()) {
             ic_->commitString(partial_);
         }
         finishSession();
@@ -366,6 +417,8 @@ private:
     std::string partial_;
     fcitx::InputContext *ic_ = nullptr;
     bool listening_ = false;
+    size_t lastLen_ = 0;
+    std::unique_ptr<fcitx::EventSourceTime> closeTimer_;
 };
 
 class VoiceAddonFactory final : public fcitx::AddonFactory {
