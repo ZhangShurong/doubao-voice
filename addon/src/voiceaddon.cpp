@@ -103,11 +103,6 @@ public:
             fcitx::EventType::InputContextKeyEvent,
             fcitx::EventWatcherPhase::PreInputMethod,
             [this](fcitx::Event &event) { handleKey(event); });
-
-        focusHandler_ = instance_->watchEvent(
-            fcitx::EventType::InputContextFocusOut,
-            fcitx::EventWatcherPhase::PostInputMethod,
-            [this](fcitx::Event &event) { handleFocusOut(event); });
     }
 
     ~VoiceAddon() override { detachSocket(); }
@@ -138,19 +133,6 @@ private:
         if (listening_) {
             stopListening();
             keyEvent.filter();
-        }
-    }
-
-    // 输入框失去焦点：立刻放弃这次会话，避免往已销毁的上下文里写
-    void handleFocusOut(fcitx::Event &event) {
-        auto &icEvent = static_cast<fcitx::InputContextEvent &>(event);
-        if (fd_ < 0) {
-            return;
-        }
-        if (icRef_.isValid() && icEvent.inputContext() == icRef_.get()) {
-            debugLog("focus out, cancel session");
-            sendLine("CANCEL");
-            aborted_ = true;
         }
     }
 
@@ -325,7 +307,7 @@ private:
                 debugLog("final: " + body);
                 if (!aborted_ && !body.empty()) {
                     clearPreedit();
-                    if (auto *context = ic()) {
+                    if (auto *context = ic(); context && context->hasFocus()) {
                         context->commitString(body);
                     }
                 }
@@ -392,7 +374,6 @@ private:
 
     fcitx::Instance *instance_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> keyHandler_;
-    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> focusHandler_;
     std::unique_ptr<fcitx::EventSourceIO> io_;
     fcitx::TrackableObjectReference<fcitx::InputContext> icRef_;
     int fd_ = -1;
