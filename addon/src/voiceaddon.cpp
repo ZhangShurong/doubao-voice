@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <string>
 
 #ifndef VOXD_PATH
@@ -161,10 +162,11 @@ private:
             closeTimer_.reset();
             finishSession();
         }
+        verifyTimer_.reset();
         ic_ = ic;
         listening_ = true;
         partial_.clear();
-        debugLog("start");
+        debugLog("start program=" + ic->program());
 
         if (!connectDaemon()) {
             debugLog("start failed: no daemon");
@@ -187,6 +189,10 @@ private:
 
     void finishSession() {
         closeTimer_.reset();
+        verifyTimer_.reset();
+        deletePending_ = false;
+        pendingText_.clear();
+        lastCommitted_.clear();
         detachSocket();
         if (ic_) {
             clearPreedit();
@@ -215,7 +221,8 @@ private:
     bool canReplace() const {
         // 只替换"刚才这一句"，长度异常就放弃，避免误删上下文
         return ic_ != nullptr && ic_->hasFocus() && lastLen_ > 0 && lastLen_ <= 200 &&
-               ic_->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText);
+               ic_->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText) &&
+               blacklist_.count(ic_->program()) == 0;
     }
 
     // ---- 守护进程 ----
@@ -349,6 +356,7 @@ private:
                     ic_->commitString(body);
                     partial_.clear();
                     lastLen_ = utf8Length(body);
+                    lastCommitted_ = body;
                     waitingReplace_ = true;
                     userTyped_ = false;
                     scheduleClose(5000);
@@ -357,15 +365,8 @@ private:
                 }
                 break;
             case 'R':
-                // 润色结果迟到：删掉刚提交的那段再写新的；不支持就保留原文
                 debugLog("replace: " + body);
-                if (!userTyped_ && canReplace() && !body.empty()) {
-                    ic_->deleteSurroundingText(-static_cast<int>(lastLen_), lastLen_);
-                    ic_->commitString(body);
-                    lastLen_ = utf8Length(body);
-                    waitingReplace_ = false;
-                    scheduleClose(600);
-                }
+                handleReplace(body);
                 break;
             case 'E':
                 debugLog("error line: " + line);
@@ -404,6 +405,63 @@ private:
         return true;
     }
 
+    // 润色结果迟到：先删掉刚提交的那段，确认真的删掉了再写新的。
+    // 有些客户端（Electron 系）会声称支持 surrounding text 却删不掉，
+    // 那种情况一律保留原文，绝不重复上屏。
+    void handleReplace(const std::string &body) {
+        if (body.empty() || !canReplace() || userTyped_) {
+            finishSession();
+            return;
+        }
+        const auto &before = ic_->surroundingText();
+        if (!before.isValid() ||
+            before.text().find(lastCommitted_) == std::string::npos) {
+            debugLog("replace skipped: no reliable surrounding text (program=" +
+                     ic_->program() + ")");
+            blacklist_.insert(ic_->program());
+            finishSession();
+            return;
+        }
+        pendingText_ = body;
+        deletePending_ = true;
+        ic_->deleteSurroundingText(-static_cast<int>(lastLen_), lastLen_);
+        verifyTimer_.reset();
+        verifyTimer_ = instance_->eventLoop().addTimeEvent(
+            CLOCK_MONOTONIC,
+            fcitx::now(CLOCK_MONOTONIC) + 150 * 1000ULL, 0,
+            [this](fcitx::EventSourceTime *, uint64_t) {
+                verifyDeletion();
+                return false;
+            });
+    }
+
+    void verifyDeletion() {
+        verifyTimer_.reset();
+        if (!deletePending_) {
+            return;
+        }
+        deletePending_ = false;
+        if (ic_ == nullptr || !ic_->hasFocus()) {
+            finishSession();
+            return;
+        }
+        const auto &after = ic_->surroundingText();
+        if (after.isValid() &&
+            after.text().find(lastCommitted_) != std::string::npos) {
+            debugLog("replace aborted: client kept the old text (program=" +
+                     ic_->program() + ")");
+            blacklist_.insert(ic_->program());
+            finishSession();
+            return;
+        }
+        ic_->commitString(pendingText_);
+        lastCommitted_ = pendingText_;
+        lastLen_ = utf8Length(pendingText_);
+        pendingText_.clear();
+        waitingReplace_ = false;
+        scheduleClose(600);
+    }
+
     void setPreedit(const std::string &text) {
         if (ic_ == nullptr || !ic_->hasFocus()) {
             return;
@@ -433,6 +491,11 @@ private:
     size_t lastLen_ = 0;
     bool waitingReplace_ = false;
     bool userTyped_ = false;
+    std::string lastCommitted_;
+    std::string pendingText_;
+    bool deletePending_ = false;
+    std::unique_ptr<fcitx::EventSourceTime> verifyTimer_;
+    std::set<std::string> blacklist_;
     std::unique_ptr<fcitx::EventSourceTime> closeTimer_;
 };
 
