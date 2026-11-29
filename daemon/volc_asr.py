@@ -127,9 +127,11 @@ class VolcStreamingASR:
         self._final = asyncio.Event()
         self._recv_task: asyncio.Task | None = None
         self._error: str | None = None
-        # 服务端返回的 text 只是当前滑动窗口，长句会被截断。
-        # 按 start_time 自己累积所有 utterance。
-        self._utterances: dict[int, str] = {}
+        # 服务端返回的 text/utterances 只是"当前这句话"的窗口，且 start_time
+        # 每条 utterance 都从 0 开始、definite 一直是 false。只能靠文本前缀
+        # 变化自己判断句子边界，把已说完的部分累积起来。
+        self._committed = ""
+        self._current = ""
 
     @property
     def text(self) -> str:
@@ -174,7 +176,8 @@ class VolcStreamingASR:
                 "end_window_size": self._end_window_ms,
             },
         }
-        self._utterances.clear()
+        self._committed = ""
+        self._current = ""
         payload = gzip.compress(json.dumps(request).encode())
         await self._ws.send(_frame(FULL_CLIENT_REQUEST, POS_SEQUENCE, 1, payload))
         self._recv_task = asyncio.create_task(self._recv_loop())
@@ -220,23 +223,31 @@ class VolcStreamingASR:
                 pass
             self._ws = None
 
+    @staticmethod
+    def _same_utterance(previous: str, current: str) -> bool:
+        if not previous or not current:
+            return True
+        if previous.startswith(current) or current.startswith(previous):
+            return True
+        common = 0
+        for left, right in zip(previous, current):
+            if left != right:
+                break
+            common += 1
+        return common >= max(1, int(min(len(previous), len(current)) * 0.5))
+
     def _compose(self, result: dict) -> str:
-        """把滑动窗口里的 utterances 累积成完整文本。"""
-        utterances = result.get("utterances") or []
-        for item in utterances:
-            if not isinstance(item, dict):
-                continue
-            text = item.get("text") or ""
-            if not text:
-                continue
-            try:
-                start = int(item.get("start_time", 0))
-            except (TypeError, ValueError):
-                start = 0
-            self._utterances[start] = text
-        if self._utterances:
-            return "".join(self._utterances[key] for key in sorted(self._utterances))
-        return result.get("text") or ""
+        text = result.get("text") or ""
+        if not text:
+            return self._committed + self._current
+        if self._current and not self._same_utterance(self._current, text):
+            # 换句了：把上一句归档，缺标点就补一个句号
+            tail = self._current
+            if tail and tail[-1] not in "。！？!?，、；：,…":
+                tail += "。"
+            self._committed += tail
+        self._current = text
+        return self._committed + self._current
 
     async def _recv_loop(self) -> None:
         try:

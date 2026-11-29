@@ -244,6 +244,13 @@ class Indicator(Gtk.Window):
         self.refresh_geometry()
         GLib.idle_add(self.place_after_layout)
 
+    def show_working(self) -> None:
+        """识别完成、模型润色中。"""
+        self.state = "working"
+        self.wave.active = False
+        self.timer.set_text("…")
+        self.show_all()
+
     def show_done(self) -> None:
         self.state = "done"
         self.wave.active = False
@@ -277,6 +284,8 @@ class Indicator(Gtk.Window):
             except ValueError:
                 pass
             self.wave.level = self.level
+        elif tag == "W":
+            self.show_working()
         elif tag == "F":
             self.show_done()
         elif tag == "E":

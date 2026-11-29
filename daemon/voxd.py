@@ -266,7 +266,6 @@ class Daemon:
 
             text = clean_text(text)
             log.info("识别结果: %s", text)
-            self.emit(f"F {text}")
 
             # 先让麦克风停下，再做可能较慢的润色
             if proc is not None:
@@ -277,11 +276,17 @@ class Daemon:
                     pass
                 proc = None
 
-            loop = asyncio.get_running_loop()
-            refined = await loop.run_in_executor(None, llm_refine, text, self.cfg)
-            if refined and refined != text:
-                log.info("润色结果: %s", refined)
-                self.emit(f"R {refined}")
+            if text:
+                # 告诉指示器"正在润色"，插件那边什么都不用做，等最终结果
+                self.emit("W", only_watchers=True)
+                loop = asyncio.get_running_loop()
+                refined = await loop.run_in_executor(None, llm_refine, text, self.cfg)
+                if refined and refined != text:
+                    log.info("润色结果: %s", refined)
+                    text = refined
+
+            # 一次性提交最终文本，全程不做删除/替换
+            self.emit(f"F {text}")
         except Exception as exc:  # noqa: BLE001
             log.exception("会话失败")
             self.emit(f"E {type(exc).__name__}: {exc}")
