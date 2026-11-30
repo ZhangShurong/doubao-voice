@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import logging
+import re
 import uuid
 from difflib import SequenceMatcher
 from typing import Callable
@@ -38,6 +40,15 @@ GZIP = 0b0001
 
 DEFAULT_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel"
 DEFAULT_RESOURCE = "volc.seedasr.sauc.duration"
+
+log = logging.getLogger("voxd.asr")
+
+# 服务端偶尔会把 PM 这种短缩写按 pm / Pm / PM 反复修正。
+# 三个以上连续重复时只保留最后一次，避免预编辑里刷出一串。
+_SHORT_REPEAT = re.compile(
+    r"(?<![A-Za-z])([A-Za-z]{1,4})((?:[。，、；：,.!? ]+\1){2,})(?![A-Za-z])",
+    re.IGNORECASE,
+)
 
 
 def _header(msg_type: int, flags: int) -> bytes:
@@ -225,19 +236,26 @@ class VolcStreamingASR:
             self._ws = None
 
     @staticmethod
-    def _same_utterance(previous: str, current: str) -> bool:
+    def _norm(text: str) -> str:
+        """比较用：忽略大小写和句末标点。"""
+        return text.casefold().strip(" \t\r\n。！？!?，、；：,…")
+
+    @classmethod
+    def _same_utterance(cls, previous: str, current: str) -> bool:
         """判断新窗口是不是同一句话的又一次识别。
 
         服务端每 200ms 推一次"当前这句话"，语音一停顿它就把窗口清空重来，
         同一个句子会被切成多个窗口。这里用相似度合并，避免把同一句
         重复拼进去。真正换句时相似度会掉到 0.1 以下。
         """
-        if not previous or not current:
+        prev = cls._norm(previous)
+        cur = cls._norm(current)
+        if not prev or not cur:
             return True
-        if previous.startswith(current) or current.startswith(previous):
+        if prev.startswith(cur) or cur.startswith(prev):
             return True
         prefix = 0
-        for left, right in zip(previous, current):
+        for left, right in zip(prev, cur):
             if left != right:
                 break
             prefix += 1
@@ -245,20 +263,51 @@ class VolcStreamingASR:
         if prefix >= 6:
             return True
         # 开头就分岔的，多半是另起一句；只有几乎一字不差时才合并
-        return SequenceMatcher(None, previous, current).ratio() >= 0.85
+        return SequenceMatcher(None, prev, cur).ratio() >= 0.85
+
+    @classmethod
+    def _merge_tail(cls, previous: str, current: str) -> str | None:
+        """新窗口只是上一句末尾几个字的再次识别时，替换尾部而不是整句重来。
+
+        典型场景是英文缩写 "PM"：服务端会在 pm / Pm / PM 之间反复修正，
+        若按"换句"处理，预编辑里就会叠出 pm。Pm。PM。
+        """
+        prev = previous.casefold()
+        cur = current.casefold()
+        limit = min(len(prev), len(cur))
+        for size in range(limit, 1, -1):
+            if prev[-size:] == cur[:size]:
+                return previous[:-size] + current
+        return None
+
+    @staticmethod
+    def _collapse_short_repeats(text: str) -> str:
+        def repl(match: re.Match) -> str:
+            tokens = re.findall(r"[A-Za-z]{1,4}", match.group(0))
+            return tokens[-1] if tokens else match.group(0)
+
+        previous = None
+        while text != previous:
+            previous = text
+            text = _SHORT_REPEAT.sub(repl, text)
+        return text
 
     def _compose(self, result: dict) -> str:
         text = result.get("text") or ""
         if not text:
-            return self._committed + self._current
+            return self._collapse_short_repeats(self._committed + self._current)
         if self._current and not self._same_utterance(self._current, text):
+            merged = self._merge_tail(self._current, text)
+            if merged is not None:
+                self._current = merged
+                return self._collapse_short_repeats(self._committed + self._current)
             # 换句了：把上一句归档，缺标点就补一个句号
-            tail = self._current
+            tail = self._collapse_short_repeats(self._current)
             if tail and tail[-1] not in "。！？!?，、；：,…":
                 tail += "。"
             self._committed += tail
         self._current = text
-        return self._committed + self._current
+        return self._collapse_short_repeats(self._committed + self._current)
 
     async def _recv_loop(self) -> None:
         try:
@@ -281,6 +330,7 @@ class VolcStreamingASR:
                     continue
 
                 result = (resp.get("msg") or {}).get("result") or {}
+                log.debug("ASR 原始窗口: %r", result.get("text") or "")
                 text = self._compose(result)
                 if text and text != self._text:
                     self._text = text
