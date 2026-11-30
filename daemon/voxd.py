@@ -7,7 +7,8 @@
 
     控制端 -> 服务端:  START / STOP / CANCEL
     观察端 -> 服务端:  WATCH              （只收不发，用于指示器）
-    服务端 -> 客户端:  S                 开始收音
+    服务端 -> 客户端:  R                 麦克风预热中（只发指示器）
+                       S                 麦克风就绪，开始收音
                        L <0-100>         音量电平
                        P <text>          实时中间结果
                        F <text>          最终结果
@@ -24,6 +25,7 @@ import logging
 import os
 import signal
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from refine import clean as clean_text, llm_config, refine as llm_refine  # noqa: E402
@@ -198,6 +200,27 @@ class Daemon:
                 log.info("客户端断开")
             writer.close()
 
+    async def read_mic_or_stop(self, proc) -> bytes | None:
+        """等一块麦克风音频，同时响应松手/取消；不设固定超时。"""
+        read_task = asyncio.create_task(proc.stdout.read(CHUNK_BYTES))
+        stop_task = asyncio.create_task(self.stop_evt.wait())
+        done, _pending = await asyncio.wait(
+            {read_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if stop_task in done:
+            read_task.cancel()
+            try:
+                await read_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            return None
+        stop_task.cancel()
+        try:
+            await stop_task
+        except asyncio.CancelledError:
+            pass
+        return read_task.result()
+
     # ---------- 会话 ----------
     async def run_session(self, wav_path: str | None = None) -> None:
         proc = None
@@ -220,6 +243,8 @@ class Daemon:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd, stdout=asyncio.subprocess.PIPE
                 )
+                # 蓝牙耳机麦从 A2DP 切到 HFP 要一会儿，先让指示器显示“准备中”
+                self.emit("R", only_watchers=True)
 
             def on_partial(text: str) -> None:
                 log.info("中间结果: %s", text)
@@ -234,10 +259,40 @@ class Daemon:
                 on_partial=on_partial,
             )
             await asr.open()
-            self.emit("S")
+
+            if wav_path:
+                # 文件输入不用等麦克风，直接开始
+                self.emit("S")
+                chunks = 0
+            else:
+                # 蓝牙耳机麦打开后要 1~2 秒才从全零静音切到真实音频。
+                # 这里不设固定超时：一直等到真音频，或者用户松手/取消。
+                wait_started = time.monotonic()
+                while True:
+                    chunk = await self.read_mic_or_stop(proc)
+                    if chunk is None:
+                        log.info("麦克风就绪前已松手")
+                        self.emit("E cancelled")
+                        return
+                    if not chunk:
+                        log.warning("麦克风没有可用音频，放弃本次会话")
+                        self.emit("E mic unavailable")
+                        return
+                    if peak_of(chunk) > 0:
+                        break
+
+                peak = peak_of(chunk)
+                log.info(
+                    "音频就绪 %.0fms peak=%d",
+                    (time.monotonic() - wait_started) * 1000,
+                    peak,
+                )
+                self.emit("S")
+                await asr.send_audio(chunk)
+                self.emit(f"L {min(100, int(peak / 80))}", only_watchers=True)
+                chunks = 1
 
             max_chunks = max(1, int(float(asr_cfg.get("max_seconds", 120)) * 10))
-            chunks = 0
             while not self.stop_evt.is_set():
                 chunk = await proc.stdout.read(CHUNK_BYTES)
                 if not chunk:
