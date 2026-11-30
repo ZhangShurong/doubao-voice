@@ -81,6 +81,9 @@ def as_bool(value: str, default: bool = True) -> bool:
 
 
 def socket_path() -> str:
+    override = os.environ.get("VOX_SOCKET")
+    if override:
+        return override
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
         return os.path.join(runtime, "doubao-voice.sock")
@@ -386,6 +389,12 @@ class Daemon:
 
 
 async def main_async(args: argparse.Namespace) -> None:
+    # --wav 是调试模式：默认换一个独立 socket，绝不能抢占正式 daemon 的
+    if args.wav and not os.environ.get("VOX_SOCKET"):
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+        os.environ["VOX_SOCKET"] = os.path.join(
+            runtime, f"doubao-voice-test-{os.getpid()}.sock"
+        )
     load_dotenv()
     cfg = load_config()
     llm = cfg.get("llm", {})
