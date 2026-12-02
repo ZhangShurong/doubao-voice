@@ -337,8 +337,9 @@ class Daemon:
                 proc = None
 
             if text:
-                # 松手后先稳住预编辑显示，润色回来再定稿
-                self.emit(f"T {text}")
+                # 松手后不再挂预编辑：润色回来直接一次性提交。
+                # 客户端在等待期间点击/失焦会把预编辑当正文提交，F 再提交
+                # 一次就会在接缝处错位重复，所以最终文本只提交这一次。
                 conf = llm_config(self.cfg)
                 # 短句且规则没改动过，润色收益很小，直接省掉这两秒
                 worth = not (len(text) < 12 and text == raw)

@@ -16,6 +16,7 @@
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <fcitx/text.h>
 
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/eventloopinterface.h>
@@ -162,6 +163,10 @@ private:
         if (fd_ >= 0) {
             sendLine("STOP");
         }
+        // 松手后立刻收起预编辑：润色要等一两秒，这段时间里客户端一旦
+        // 点击/失焦，会把“可提交的预编辑”当正文写进去，F 再提交一次就
+        // 会在接缝处错位重复。收起后最终文本只在 F 里提交。
+        clearPreedit();
     }
 
     void finishSession() {
@@ -291,15 +296,10 @@ private:
                 line.size() > 2 ? line.substr(2) : std::string();
             switch (tag) {
             case 'P':
-                // 边说边出字：流式中间结果直接画在光标处
-                if (!aborted_ && !body.empty()) {
+                // 边说边出字：流式中间结果直接画在光标处。
+                // 松手之后到达的中间结果不再画，避免和最终提交叠在一起。
+                if (!aborted_ && listening_ && !body.empty()) {
                     partial_ = body;
-                    setPreedit(body);
-                }
-                break;
-            case 'T':
-                // 松手后、润色回来前，保持显示最终识别文本
-                if (!aborted_ && !body.empty()) {
                     setPreedit(body);
                 }
                 break;
@@ -358,7 +358,11 @@ private:
             return;
         }
         fcitx::Text preedit;
-        preedit.append(text);
+        // 标成 DontCommit：客户端在点击/失焦/reset 时会把“可提交的预编辑”
+        // 当成正文提交（fcitx5-gtk 的 commit_preedit、fcitx5-qt 的
+        // commitPreedit），而我们的最终文本只在 F 里提交一次。不标记的话，
+        // 听写中点一下鼠标就会把预编辑写进输入框，F 再写一次，接缝处错位重复。
+        preedit.append(text, fcitx::TextFormatFlag::DontCommit);
         context->inputPanel().setClientPreedit(preedit);
         context->updatePreedit();
     }
