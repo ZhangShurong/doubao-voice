@@ -158,6 +158,7 @@ private:
         suppressed_ = false;
         aborted_ = false;
         partial_.clear();
+        preeditDirty_ = false;
         debugLog("start program=" + context->program());
 
         if (!connectDaemon()) {
@@ -190,6 +191,7 @@ private:
         }
         icRef_.unwatch();
         partial_.clear();
+        preeditDirty_ = false;
         listening_ = false;
         settling_ = false;
         suppressed_ = false;
@@ -315,8 +317,10 @@ private:
                 // 边说边出字；松手后 ASR 定稿前也继续刷新预编辑。
                 // 用户一旦开始敲字（suppressed_）就不再画，避免抢输入法状态。
                 if (!aborted_ && !suppressed_ && (listening_ || settling_) && !body.empty()) {
-                    partial_ = body;
-                    setPreedit(body);
+                    if (body != partial_) {
+                        partial_ = body;
+                        preeditDirty_ = true;
+                    }
                 }
                 break;
             case 'F':
@@ -339,6 +343,15 @@ private:
             }
             if (fd_ < 0) {
                 break;
+            }
+        }
+        // 同一次读取里可能叠着多条 P：只把最新的文本推给客户端一次，
+        // 避免排队多个 updatePreedit 事件把同一段预编辑重复刷好几遍。
+        if (preeditDirty_) {
+            preeditDirty_ = false;
+            if (!aborted_ && !suppressed_ && (listening_ || settling_) &&
+                !partial_.empty()) {
+                setPreedit(partial_);
             }
         }
     }
@@ -405,6 +418,7 @@ private:
     bool settling_ = false;    // 已松手，等 daemon 的 F/E（预编辑先挂着）
     bool suppressed_ = false;  // 用户开始敲字，预编辑已撤掉
     bool aborted_ = false;
+    bool preeditDirty_ = false;  // 有新的 P 等待刷新
 };
 
 class VoiceAddonFactory final : public fcitx::AddonFactory {

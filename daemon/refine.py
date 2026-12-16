@@ -24,6 +24,12 @@ REPEAT_RE = re.compile(r"([\u4e00-\u9fff]{2,3})\1+")
 CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 # 重复标点
 DUP_PUNCT_RE = re.compile(r"([，。！？；：、,.!?;:…])\1+")
+# 句末语气词（「这个/那个」是常见指示词，不算语气词，避免误判）
+MODAL_TAIL_RE = re.compile(r"[啊呀吧呢嘛哦啦咯](?=[，。！？!?,.!?;:、…]|$)")
+# 中英文/数字紧贴，例如 ASR 常见的「Q4的」「用HTML」
+CJK_LATIN_ADJ_RE = re.compile(r"(?:[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff])")
+# 句号/问号/感叹号后面还有内容
+INNER_SENTENCE_END_RE = re.compile(r"[。！？!?]\s*[^\s]")
 
 # 这些词后面不可能真的结束一句话，多半是 VAD 在停顿处硬插了标点
 DANGLING_TAIL = (
@@ -105,10 +111,32 @@ def clean(text: str) -> str:
 
 
 def looks_oral(text: str) -> bool:
-    """粗略判断是否值得交给 LLM：有语气词残留或句子偏长。"""
-    if len(text) >= 18:
+    """规则清洗后，判断是否还值得花一次 LLM 润色。
+
+    之前的实现把「长度 >= 18」或文本里出现「这个」都算口语，导致几乎每次
+    松手都要白等一秒多，而且不少调用返回原文。这里只抓规则处理不了的
+    口语痕迹和断句异常，已经很干净的书面句直接跳过。
+    """
+    if any(ch in text for ch in ("嗯", "呃", "额", "唉")) or "就是说" in text:
         return True
-    return any(filler in text for filler in FILLERS)
+    if MODAL_TAIL_RE.search(text):
+        return True
+    if CJK_LATIN_ADJ_RE.search(text):
+        return True
+    if len(text) < 18:
+        return False
+    # 一个窗口里出现多句：ASR 有时把停顿硬插成句号，需要 LLM 修断句
+    if INNER_SENTENCE_END_RE.search(text):
+        return True
+    segments = [re.sub(r"\s+", "", part) for part in re.split(f"[{re.escape(PUNCT)}]", text)]
+    segments = [part for part in segments if part]
+    # 整段小句重复（例如「你还括号只记 Q4呢？…你还括号只记 Q4呢？」）
+    if len(segments) != len(set(segments)):
+        return True
+    # 长句完全没有标点
+    if not any(ch in text for ch in PUNCT):
+        return True
+    return False
 
 
 # ---------------- LLM 润色（OpenAI 兼容协议）----------------
