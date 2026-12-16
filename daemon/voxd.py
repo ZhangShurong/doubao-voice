@@ -28,7 +28,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from refine import clean as clean_text, llm_config, refine as llm_refine  # noqa: E402
+from refine import clean as clean_text, llm_config, looks_oral, refine as llm_refine  # noqa: E402
 from volc_asr import DEFAULT_RESOURCE, VolcStreamingASR  # noqa: E402
 
 log = logging.getLogger("voxd")
@@ -135,7 +135,9 @@ class Daemon:
     def __init__(self, api_key: str, cfg: dict) -> None:
         self.api_key = api_key
         self.cfg = cfg
-        self.writer: asyncio.StreamWriter | None = None
+        # 观察端（指示器）只收消息，不算控制端：它重连/退出绝不能
+        # 影响正在进行的听写。只有发过 START/STOP/CANCEL 的连接才算控制端。
+        self.control: set[asyncio.StreamWriter] = set()
         self.clients: set[asyncio.StreamWriter] = set()
         self.watchers: set[asyncio.StreamWriter] = set()
         self.session_task: asyncio.Task | None = None
@@ -155,16 +157,17 @@ class Daemon:
         for target in targets:
             if target.is_closing():
                 self.clients.discard(target)
+                self.watchers.discard(target)
                 continue
             try:
                 target.write(data)
             except Exception:  # noqa: BLE001
                 self.clients.discard(target)
+                self.watchers.discard(target)
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         log.info("客户端接入 %s", writer.get_extra_info("peername"))
         self.clients.add(writer)
-        self.writer = writer
         watching = False
         try:
             while True:
@@ -177,6 +180,9 @@ class Daemon:
                     self.watchers.add(writer)
                     log.info("指示器接入（观察模式）")
                     continue
+                if cmd not in ("START", "STOP", "CANCEL"):
+                    continue
+                self.control.add(writer)
                 if cmd == "START":
                     if self.session_task and not self.session_task.done():
                         self.emit("E busy")
@@ -192,10 +198,12 @@ class Daemon:
         except (ConnectionResetError, BrokenPipeError):
             pass
         finally:
+            was_control = writer in self.control
+            self.control.discard(writer)
             self.clients.discard(writer)
             self.watchers.discard(writer)
-            if self.writer is writer:
-                self.writer = None
+            # 只有最后一个控制端断开才中止会话；指示器重连不能误杀
+            if was_control and not self.control:
                 if self.session_task and not self.session_task.done():
                     self.cancel_requested = True
                     self.stop_evt.set()
@@ -337,12 +345,12 @@ class Daemon:
                 proc = None
 
             if text:
-                # 松手后不再挂预编辑：润色回来直接一次性提交。
-                # 客户端在等待期间点击/失焦会把预编辑当正文提交，F 再提交
-                # 一次就会在接缝处错位重复，所以最终文本只提交这一次。
+                # 松手后插件先把预编辑挂住显示原文，润色回来再一次性提交；
+                # 客户端点击/失焦不会提交 DontCommit 的预编辑，不会重复上屏。
                 conf = llm_config(self.cfg)
-                # 短句且规则没改动过，润色收益很小，直接省掉这两秒
-                worth = not (len(text) < 12 and text == raw)
+                # 已经够干净（没有语气词、也不长）就别白等一次 LLM：
+                # 这类"润色"实测经常原样返回，白白多等 1 秒多。
+                worth = looks_oral(text)
                 if worth and conf["enabled"] and conf["model"]:
                     self.emit("W", only_watchers=True)
                     loop = asyncio.get_running_loop()
@@ -350,10 +358,12 @@ class Daemon:
                     if refined and refined != text:
                         log.info("润色结果: %s", refined)
                         text = refined
+                    elif refined:
+                        log.info("润色无改动")
                     else:
                         log.info("润色跳过或失败，用原文")
                 else:
-                    log.info("短句无需润色，直接上屏")
+                    log.info("文本已够干净，跳过润色")
 
             # 一次性提交最终文本，全程不做删除/替换
             self.emit(f"F {text}")
@@ -427,11 +437,23 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    main_task = loop.create_task(main_async(args))
+    # 收到 SIGTERM 先取消主任务，让 server/ASR 连接走正常的 async with 收尾；
+    # 直接 loop.stop() 会把未关闭的 transport 留给 GC，退出时刷一屏
+    # "Event loop is closed"，systemd 还会记成 status=1。
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, loop.stop)
+        loop.add_signal_handler(sig, main_task.cancel)
     try:
-        loop.run_until_complete(main_async(args))
+        loop.run_until_complete(main_task)
+    except asyncio.CancelledError:
+        pass
     finally:
+        pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
         loop.close()
 
 

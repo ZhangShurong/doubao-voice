@@ -125,8 +125,19 @@ private:
 
         if (!release) {
             if (sym == triggerSym() && !listening_) {
+                // 上一句还在等润色结果（预编辑还挂着），先别开新会话：
+                // daemon 这时只会回 E busy，容易把两段文本搅在一起。
+                if (settling_) {
+                    return;
+                }
                 startListening(keyEvent.inputContext());
                 keyEvent.filter();
+                return;
+            }
+            // 定稿前用户已经开始敲字：撤掉预编辑，别和输入法的组合文本打架
+            if (settling_ && !suppressed_) {
+                clearPreedit();
+                suppressed_ = true;
             }
             return;
         }
@@ -143,6 +154,8 @@ private:
         }
         icRef_ = context->watch();
         listening_ = true;
+        settling_ = false;
+        suppressed_ = false;
         aborted_ = false;
         partial_.clear();
         debugLog("start program=" + context->program());
@@ -159,14 +172,15 @@ private:
 
     void stopListening() {
         listening_ = false;
+        // 松手后先留着预编辑：ASR 定稿 + 润色还要 1~2 秒，这段空白期
+        // 让用户先看到刚说的话。F 到达时再 clearPreedit + 一次性提交，
+        // 预编辑是 DontCommit，客户端点击/失焦不会把它当正文写进去。
+        settling_ = true;
+        suppressed_ = false;
         debugLog("stop");
         if (fd_ >= 0) {
             sendLine("STOP");
         }
-        // 松手后立刻收起预编辑：润色要等一两秒，这段时间里客户端一旦
-        // 点击/失焦，会把“可提交的预编辑”当正文写进去，F 再提交一次就
-        // 会在接缝处错位重复。收起后最终文本只在 F 里提交。
-        clearPreedit();
     }
 
     void finishSession() {
@@ -177,6 +191,8 @@ private:
         icRef_.unwatch();
         partial_.clear();
         listening_ = false;
+        settling_ = false;
+        suppressed_ = false;
         aborted_ = false;
     }
 
@@ -296,9 +312,9 @@ private:
                 line.size() > 2 ? line.substr(2) : std::string();
             switch (tag) {
             case 'P':
-                // 边说边出字：流式中间结果直接画在光标处。
-                // 松手之后到达的中间结果不再画，避免和最终提交叠在一起。
-                if (!aborted_ && listening_ && !body.empty()) {
+                // 边说边出字；松手后 ASR 定稿前也继续刷新预编辑。
+                // 用户一旦开始敲字（suppressed_）就不再画，避免抢输入法状态。
+                if (!aborted_ && !suppressed_ && (listening_ || settling_) && !body.empty()) {
                     partial_ = body;
                     setPreedit(body);
                 }
@@ -328,8 +344,10 @@ private:
     }
 
     void onDaemonClosed() {
-        if (!aborted_ && listening_) {
-            if (auto *context = ic(); context && !partial_.empty()) {
+        // 会话中途 daemon 挂了：把已经看到的中间结果提交掉，别丢字。
+        if (!aborted_ && !partial_.empty()) {
+            if (auto *context = ic(); context && context->hasFocus()) {
+                clearPreedit();
                 context->commitString(partial_);
             }
         }
@@ -383,7 +401,9 @@ private:
     int fd_ = -1;
     std::string inbuf_;
     std::string partial_;
-    bool listening_ = false;
+    bool listening_ = false;   // 按住触发键、麦克风收音中
+    bool settling_ = false;    // 已松手，等 daemon 的 F/E（预编辑先挂着）
+    bool suppressed_ = false;  // 用户开始敲字，预编辑已撤掉
     bool aborted_ = false;
 };
 

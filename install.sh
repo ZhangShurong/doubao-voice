@@ -4,8 +4,7 @@
 # 全部装到用户目录，不需要 root：
 #   ~/.local/lib/doubao-voice/        守护进程 + 指示器 + fcitx5 插件
 #   ~/.local/share/fcitx5/addon/      插件描述
-#   ~/.config/systemd/user/           守护进程服务
-#   ~/.config/autostart/              指示器自启
+#   ~/.config/systemd/user/           守护进程 + 指示器服务
 #
 # 若系统没有 fcitx5-devel，会自动下载 rpm 并解包出头文件来编译，不需要 sudo。
 
@@ -52,7 +51,7 @@ cmake --build "${BUILD}" -j"$(nproc)" >/dev/null
 
 # ---------- 3. 安装文件 ----------
 info "安装到 ${LIBDIR}"
-install -d "${LIBDIR}" "${APPDIR}" "${UNITDIR}" "${AUTOSTART}" "${CONFDIR}"
+install -d "${LIBDIR}" "${APPDIR}" "${UNITDIR}" "${CONFDIR}"
 install -m 0644 "${SRC_DIR}/daemon/volc_asr.py" "${LIBDIR}/volc_asr.py"
 install -m 0644 "${SRC_DIR}/daemon/refine.py" "${LIBDIR}/refine.py"
 install -m 0755 "${SRC_DIR}/daemon/voxd.py" "${LIBDIR}/voxd.py"
@@ -88,38 +87,48 @@ RestartSec=2
 WantedBy=default.target
 EOF
 
-# ---------- 6. 指示器自启（走 XWayland 才能绝对定位）----------
-cat > "${AUTOSTART}/doubao-indicator.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Doubao Voice Indicator
-Comment=豆包语音输入悬浮指示器
-Exec=env GDK_BACKEND=x11 /usr/bin/python3 ${LIBDIR}/indicator.py
-Terminal=false
-NoDisplay=true
-X-GNOME-Autostart-enabled=true
+# ---------- 6. 指示器（systemd 服务；走 XWayland 才能绝对定位）----------
+# 不再往 ~/.config/autostart 里放 .desktop：KDE 的 systemd 自启生成器连
+# doubao-indicator.desktop.disabled 都会拉起，和 service 叠出两个窗口。
+cat > "${UNITDIR}/doubao-indicator.service" <<EOF
+[Unit]
+Description=Doubao voice floating indicator
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=GDK_BACKEND=x11
+ExecStart=/usr/bin/python3 ${LIBDIR}/indicator.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
 EOF
+
+# 清掉旧版留下的自启文件（包括改名成 .disabled 的）
+rm -f "${AUTOSTART}/doubao-indicator.desktop" "${AUTOSTART}/doubao-indicator.desktop.disabled"
 
 systemctl --user daemon-reload
 systemctl --user enable doubao-voice.service
 systemctl --user restart doubao-voice.service
+systemctl --user enable doubao-indicator.service
+systemctl --user restart doubao-indicator.service
 
 # ---------- 7. 提示 ----------
 info "完成"
 cat <<EOF
 
 已安装：
-  插件    ${LIBDIR}/libdoubao-voice.so
-  服务    doubao-voice.service（已启动）
-  指示器  ${AUTOSTART}/doubao-indicator.desktop（下次登录自启）
+  插件      ${LIBDIR}/libdoubao-voice.so
+  服务      doubao-voice.service（已启动）
+  指示器    doubao-indicator.service（已启动）
 
 还需要一步才算生效：
   重启 fcitx5，让插件二进制被重新加载。
   KDE 下最省事的方式是注销重登；或执行：
       fcitx5-remote -e; setsid fcitx5 -d
-
-现在就想看到指示器的话：
-      env GDK_BACKEND=x11 python3 ${LIBDIR}/indicator.py &
 
 改配置后重启服务即可，不用动插件：
       systemctl --user restart doubao-voice

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import math
 import os
 import socket
@@ -30,6 +31,25 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 import cairo  # noqa: E402
 
 SOCKET_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "doubao-voice.sock")
+
+
+def acquire_single_instance() -> int:
+    """同一条会话只允许一个指示器。
+
+    自启的 .desktop 和 systemd service 任何一方残留都会拉起第二份，
+    两份窗口叠在一起看不见，但会重复画 30fps、各自占 ~57MB，还会
+    让 daemon 多一个观察端。用 flock 兜底，谁先到谁留下。
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+    path = os.path.join(runtime, f"doubao-indicator-{os.getuid()}.lock")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise SystemExit(0) from None
+    return fd
+
 
 # 下面都是 96 DPI 下的逻辑尺寸，实际渲染时统一乘 scale。
 POD_W = 124.0
@@ -500,6 +520,9 @@ def start_demo(indicator: "Indicator") -> None:
 
 
 def main() -> None:
+    lock_fd = None
+    if "--demo" not in sys.argv:
+        lock_fd = acquire_single_instance()  # noqa: F841  进程存活期间一直持有
     indicator = Indicator()
     indicator.set_position(Gtk.WindowPosition.NONE)
     indicator.show_all()
