@@ -6,6 +6,7 @@
 行协议（UTF-8，\\n 结尾）::
 
     控制端 -> 服务端:  START / STOP / CANCEL
+                       CTX <text>        手动输入词上下文（可多条，START 之前发）
     观察端 -> 服务端:  WATCH              （只收不发，用于指示器）
     服务端 -> 客户端:  R                 麦克风预热中（只发指示器）
                        S                 麦克风就绪，开始收音
@@ -192,12 +193,20 @@ class Daemon:
         log.info("客户端接入 %s", writer.get_extra_info("peername"))
         self.clients.add(writer)
         watching = False
+        typed: list[str] = []
         try:
             while True:
                 line = await reader.readline()
                 if not line:
                     break
-                cmd = line.decode(errors="ignore").strip().upper()
+                raw_line = line.decode(errors="ignore").rstrip("\r\n")
+                if raw_line.startswith("CTX "):
+                    item = " ".join(raw_line[4:].split())
+                    if item:
+                        typed.append(item[:120])
+                        del typed[:-8]
+                    continue
+                cmd = raw_line.strip().upper()
                 if cmd == "WATCH":
                     watching = True
                     self.watchers.add(writer)
@@ -212,7 +221,9 @@ class Daemon:
                         continue
                     self.stop_evt.clear()
                     self.cancel_requested = False
-                    self.session_task = asyncio.create_task(self.run_session(self.wav_path))
+                    self.session_task = asyncio.create_task(
+                        self.run_session(self.wav_path, typed_context=list(typed))
+                    )
                 elif cmd == "STOP":
                     self.stop_evt.set()
                 elif cmd == "CANCEL":
@@ -256,7 +267,11 @@ class Daemon:
         return read_task.result()
 
     # ---------- 会话 ----------
-    async def run_session(self, wav_path: str | None = None) -> None:
+    async def run_session(
+        self,
+        wav_path: str | None = None,
+        typed_context: list[str] | None = None,
+    ) -> None:
         proc = None
         asr = None
         audio_cfg = self.cfg.get("audio", {})
@@ -264,6 +279,13 @@ class Daemon:
         words = load_words()
         corrections = load_corrections()
         recent = list(self.history)
+        typed = [item for item in (typed_context or []) if item][-12:]
+        hotwords: list[str] = []
+        seen_hotwords: set[str] = set()
+        for item in list(words) + list(reversed(typed)):
+            if item and item not in seen_hotwords:
+                seen_hotwords.add(item)
+                hotwords.append(item)
         try:
             if wav_path:
                 proc = await asyncio.create_subprocess_exec(
@@ -294,7 +316,7 @@ class Daemon:
                 enable_punc=as_bool(asr_cfg.get("enable_punc"), True),
                 enable_itn=as_bool(asr_cfg.get("enable_itn"), True),
                 on_partial=on_partial,
-                hotwords=words,
+                hotwords=hotwords,
                 recent=recent,
             )
             await asr.open()
@@ -409,6 +431,7 @@ class Daemon:
                             self.cfg,
                             on_refine_partial,
                             recent=recent,
+                            typed=typed,
                             words=words,
                             corrections=corrections,
                         ),

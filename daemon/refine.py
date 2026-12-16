@@ -171,6 +171,7 @@ MAX_PROMPT_WORDS = 120
 MAX_PROMPT_CORRECTIONS = 80
 MAX_RECENT_TEXTS = 4
 MAX_RECENT_CHARS = 240
+MAX_TYPED_TEXTS = 12
 
 
 def config_dir() -> str:
@@ -252,6 +253,7 @@ def build_system_prompt(
     words: list[str] | None = None,
     corrections: list[tuple[str, str]] | None = None,
     recent: list[str] | None = None,
+    typed: list[str] | None = None,
 ) -> str:
     parts = [SYSTEM_PROMPT]
     if words:
@@ -266,6 +268,17 @@ def build_system_prompt(
             "用户确认的纠错规则（原文命中了错词时必须替换成正词）：\n"
             + "\n".join(f"{wrong} -> {right}" for wrong, right in pairs)
         )
+    if typed:
+        lines: list[str] = []
+        for item in typed[-MAX_TYPED_TEXTS:]:
+            text = " ".join(item.split())
+            if text:
+                lines.append(f"- {text[:MAX_RECENT_CHARS]}")
+        if lines:
+            parts.append(
+                "用户最近手动输入过的词/短语（用于参考常用写法、术语和当前话题；"
+                "不要复述，不要生硬插入原文没有的词）：\n" + "\n".join(lines)
+            )
     if recent:
         lines: list[str] = []
         for item in recent[:MAX_RECENT_TEXTS]:
@@ -375,6 +388,7 @@ def refine_stream(
     on_partial: Callable[[str], None] | None = None,
     *,
     recent: list[str] | None = None,
+    typed: list[str] | None = None,
     words: list[str] | None = None,
     corrections: list[tuple[str, str]] | None = None,
 ) -> str | None:
@@ -394,7 +408,9 @@ def refine_stream(
             [
                 {
                     "role": "system",
-                    "content": build_system_prompt(words, corrections, recent),
+                    "content": build_system_prompt(
+                        words, corrections, recent, typed
+                    ),
                 },
                 {"role": "user", "content": text},
             ],

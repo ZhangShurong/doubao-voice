@@ -22,6 +22,7 @@
 #include <fcitx-utils/eventloopinterface.h>
 #include <fcitx-utils/keysym.h>
 #include <fcitx-utils/trackableobject.h>
+#include <fcitx-utils/capabilityflags.h>
 
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -31,9 +32,11 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <string>
 
@@ -104,6 +107,14 @@ public:
             fcitx::EventType::InputContextKeyEvent,
             fcitx::EventWatcherPhase::PreInputMethod,
             [this](fcitx::Event &event) { handleKey(event); });
+        commitHandler_ = instance_->watchEvent(
+            fcitx::EventType::InputContextCommitString,
+            fcitx::EventWatcherPhase::PostInputMethod,
+            [this](fcitx::Event &event) { handleCommit(event); });
+        commitWithCursorHandler_ = instance_->watchEvent(
+            fcitx::EventType::InputContextCommitStringWithCursor,
+            fcitx::EventWatcherPhase::PostInputMethod,
+            [this](fcitx::Event &event) { handleCommitWithCursor(event); });
     }
 
     ~VoiceAddon() override { detachSocket(); }
@@ -167,6 +178,10 @@ private:
             listening_ = false;
             icRef_.unwatch();
             return;
+        }
+        // 先把插件旁听到的最近手动输入词/短语作为上下文发给 daemon
+        for (const auto &item : typedRecent_) {
+            sendLine("CTX " + item);
         }
         sendLine("START");
         attachSocket();
@@ -339,6 +354,7 @@ private:
                 if (!aborted_ && !body.empty()) {
                     clearPreedit();
                     if (auto *context = ic(); context && context->hasFocus()) {
+                        skipNextVoiceCommit_ = true;
                         context->commitString(body);
                     }
                 }
@@ -372,10 +388,91 @@ private:
         if (!aborted_ && !partial_.empty()) {
             if (auto *context = ic(); context && context->hasFocus()) {
                 clearPreedit();
+                skipNextVoiceCommit_ = true;
                 context->commitString(partial_);
             }
         }
         finishSession();
+    }
+
+    // ---- 手动输入旁听（用于给下一次听写提供上下文）----
+    void handleCommit(fcitx::Event &event) {
+        auto &commit = static_cast<fcitx::CommitStringEvent &>(event);
+        if (skipNextVoiceCommit_) {
+            skipNextVoiceCommit_ = false;
+            return;
+        }
+        if (isSensitiveContext(commit.inputContext())) {
+            return;
+        }
+        rememberTyped(commit.text());
+    }
+
+    void handleCommitWithCursor(fcitx::Event &event) {
+        auto &commit = static_cast<fcitx::CommitStringWithCursorEvent &>(event);
+        if (skipNextVoiceCommit_) {
+            skipNextVoiceCommit_ = false;
+            return;
+        }
+        if (isSensitiveContext(commit.inputContext())) {
+            return;
+        }
+        rememberTyped(commit.text());
+    }
+
+    static bool isSensitiveContext(fcitx::InputContext *context) {
+        if (context == nullptr) {
+            return false;
+        }
+        const auto flags = context->capabilityFlags();
+        return flags.test(fcitx::CapabilityFlag::Password) ||
+               flags.test(fcitx::CapabilityFlag::Sensitive);
+    }
+
+    void rememberTyped(const std::string &text) {
+        std::string cleaned;
+        cleaned.reserve(text.size());
+        for (char ch : text) {
+            if (ch == '\r' || ch == '\n' || ch == '\t') {
+                cleaned.push_back(' ');
+            } else {
+                cleaned.push_back(ch);
+            }
+        }
+        size_t begin = 0;
+        size_t end = cleaned.size();
+        while (begin < end &&
+               std::isspace(static_cast<unsigned char>(cleaned[begin]))) {
+            ++begin;
+        }
+        while (end > begin &&
+               std::isspace(static_cast<unsigned char>(cleaned[end - 1]))) {
+            --end;
+        }
+        cleaned = cleaned.substr(begin, end - begin);
+        if (cleaned.empty() || cleaned.size() > 120) {
+            return;
+        }
+        bool meaningful = false;
+        for (unsigned char ch : cleaned) {
+            if (ch >= 0x80 || std::isalnum(ch)) {
+                meaningful = true;
+                break;
+            }
+        }
+        if (!meaningful) {
+            return;
+        }
+        for (auto it = typedRecent_.begin(); it != typedRecent_.end(); ++it) {
+            if (*it == cleaned) {
+                typedRecent_.erase(it);
+                break;
+            }
+        }
+        typedRecent_.push_back(cleaned);
+        while (typedRecent_.size() > 12) {
+            typedRecent_.pop_front();
+        }
     }
 
     bool sendLine(const std::string &line) {
@@ -420,6 +517,9 @@ private:
 
     fcitx::Instance *instance_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> keyHandler_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> commitHandler_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>
+        commitWithCursorHandler_;
     std::unique_ptr<fcitx::EventSourceIO> io_;
     fcitx::TrackableObjectReference<fcitx::InputContext> icRef_;
     int fd_ = -1;
@@ -431,6 +531,8 @@ private:
     bool suppressed_ = false;  // 用户开始敲字，预编辑已撤掉
     bool aborted_ = false;
     bool preeditDirty_ = false;  // 有新的 P 等待刷新
+    std::deque<std::string> typedRecent_;  // 最近手动输入提交的词/短语
+    bool skipNextVoiceCommit_ = false;     // 下一次 commit 是插件自己发的
 };
 
 class VoiceAddonFactory final : public fcitx::AddonFactory {

@@ -73,6 +73,9 @@ Rime
 - `corrections.txt` 在 ASR 规则清洗后、LLM 润色后各做一次确定性替换，也会注入 prompt
 - 最近 4 条最终文本只保存在 daemon 内存里，作为 ASR 的 dialog_ctx 上下文和润色上下文；
   daemon 重启后清空，不落盘
+- 插件会旁听 fcitx5 里手动输入法（如 Rime）的最近 12 条提交词/短语（跳过密码/敏感输入框，
+  也会跳过语音输入自己的提交），作为下一次听写的 ASR 热词补充和 LLM 上下文；
+  只保存在 fcitx5 插件内存里，注销/重启 fcitx5 后清空
 
 ## 使用
 
