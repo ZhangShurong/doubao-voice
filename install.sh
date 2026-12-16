@@ -70,6 +70,17 @@ fi
 if [ ! -f "${CONFDIR}/key" ]; then
     echo "Super_R" > "${CONFDIR}/key"
 fi
+if [ ! -f "${CONFDIR}/words.txt" ]; then
+    cat > "${CONFDIR}/words.txt" <<'EOF'
+# 个性化热词，一行一个（专有名词、人名、术语）；越靠前优先级越高
+EOF
+fi
+if [ ! -f "${CONFDIR}/corrections.txt" ]; then
+    cat > "${CONFDIR}/corrections.txt" <<'EOF'
+# 纠错映射，一行一条：错词=正词
+# 例：刘诗润色=流式润色
+EOF
+fi
 
 # ---------- 5. systemd 服务 ----------
 cat > "${UNITDIR}/doubao-voice.service" <<EOF

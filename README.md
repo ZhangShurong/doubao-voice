@@ -50,6 +50,30 @@ API Key 放在 `~/.doubao.env`：
 api_key=xxxx
 ```
 
+## 个性化准确率
+
+`~/.config/doubao-voice/` 下有两个可选文件，改完立即对下一次听写生效，不用重启：
+
+```ini
+# ~/.config/doubao-voice/words.txt   一行一个热词/专有名词
+流式润色
+OKR
+Q4
+Rime
+```
+
+```ini
+# ~/.config/doubao-voice/corrections.txt   一行一条 错词=正词
+刘诗润色=流式润色
+```
+
+- `words.txt` 会作为豆包 ASR 的 `request.corpus.context.hotwords` 热词直传，
+  同时注入 LLM 润色 prompt；双向流式热词上下文约 100 tokens，服务端从前往后截断，
+  所以重要的词放前面
+- `corrections.txt` 在 ASR 规则清洗后、LLM 润色后各做一次确定性替换，也会注入 prompt
+- 最近 4 条最终文本只保存在 daemon 内存里，作为 ASR 的 dialog_ctx 上下文和润色上下文；
+  daemon 重启后清空，不落盘
+
 ## 使用
 
 1. 光标点进任意输入框

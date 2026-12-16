@@ -43,6 +43,11 @@ DEFAULT_RESOURCE = "volc.seedasr.sauc.duration"
 
 log = logging.getLogger("voxd.asr")
 
+MAX_HOTWORDS = 50
+MAX_HOTWORD_CHARS = 240
+MAX_DIALOG_TEXTS = 4
+MAX_DIALOG_CHARS = 240
+
 # 服务端偶尔会把 PM 这种短缩写按 pm / Pm / PM 反复修正。
 # 三个以上连续重复时只保留最后一次，避免预编辑里刷出一串。
 _SHORT_REPEAT = re.compile(
@@ -71,6 +76,48 @@ def _frame(msg_type: int, flags: int, seq: int, payload: bytes) -> bytes:
             payload,
         ]
     )
+
+
+def build_corpus_context(
+    hotwords: list[str] | None,
+    recent: list[str] | None = None,
+) -> str | None:
+    """构造 request.corpus.context 的 JSON 字符串。
+
+    双向流式接口把热词直传和对话上下文放在同一个 context 字符串里，
+    热词上限约 100 tokens，服务端会从前往后截断，所以这里也先做保守裁剪。
+    """
+    payload: dict = {}
+    if hotwords:
+        selected: list[dict[str, str]] = []
+        total_chars = 0
+        for item in hotwords:
+            word = (item or "").strip()
+            if not word:
+                continue
+            if len(selected) >= MAX_HOTWORDS or total_chars + len(word) > MAX_HOTWORD_CHARS:
+                break
+            selected.append({"word": word})
+            total_chars += len(word)
+        if selected:
+            payload["hotwords"] = selected
+    if recent:
+        texts: list[dict[str, str]] = []
+        for item in recent:
+            text = " ".join((item or "").split())
+            if not text:
+                continue
+            texts.append({"text": text[:MAX_DIALOG_CHARS]})
+            if len(texts) >= MAX_DIALOG_TEXTS:
+                break
+        if texts:
+            # 接口约定最新一轮排在最前面
+            texts.reverse()
+            payload["context_type"] = "dialog_ctx"
+            payload["context_data"] = texts
+    if not payload:
+        return None
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def parse_response(data: bytes) -> dict:
@@ -123,6 +170,8 @@ class VolcStreamingASR:
         end_window_ms: int = 500,
         enable_punc: bool = True,
         enable_itn: bool = True,
+        hotwords: list[str] | None = None,
+        recent: list[str] | None = None,
     ) -> None:
         self._api_key = api_key
         self._resource_id = resource_id
@@ -132,6 +181,8 @@ class VolcStreamingASR:
         self._end_window_ms = end_window_ms
         self._enable_punc = enable_punc
         self._enable_itn = enable_itn
+        self._hotwords = hotwords
+        self._recent = recent
 
         self._ws = None
         self._seq = 1
@@ -188,6 +239,9 @@ class VolcStreamingASR:
                 "end_window_size": self._end_window_ms,
             },
         }
+        context = build_corpus_context(self._hotwords, self._recent)
+        if context:
+            request["request"]["corpus"] = {"context": context}
         self._committed = ""
         self._current = ""
         payload = gzip.compress(json.dumps(request).encode())

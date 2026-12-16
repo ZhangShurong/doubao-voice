@@ -27,10 +27,14 @@ import os
 import signal
 import sys
 import time
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from refine import (  # noqa: E402
+    apply_corrections,
     clean as clean_text,
+    load_corrections,
+    load_words,
     llm_config,
     looks_oral,
     preview_text,
@@ -41,6 +45,7 @@ from volc_asr import DEFAULT_RESOURCE, VolcStreamingASR  # noqa: E402
 log = logging.getLogger("voxd")
 
 CHUNK_BYTES = 3200  # 100ms @ 16kHz mono s16le
+RECENT_CONTEXT_SIZE = 4
 CONFIG_PATH = os.environ.get(
     "VOX_CONFIG", os.path.expanduser("~/.config/doubao-voice/config.ini")
 )
@@ -151,6 +156,17 @@ class Daemon:
         self.stop_evt = asyncio.Event()
         self.cancel_requested = False
         self.wav_path: str | None = None
+        # 最近几条最终文本只留在内存里，用于 ASR/润色上下文
+        self.history: list[str] = []
+
+    def remember(self, text: str) -> None:
+        text = " ".join(text.split())
+        if not text:
+            return
+        if self.history and self.history[-1] == text:
+            return
+        self.history.append(text)
+        del self.history[:-RECENT_CONTEXT_SIZE]
 
     # ---------- IPC ----------
     def emit(self, line: str, only_watchers: bool = False) -> None:
@@ -245,6 +261,9 @@ class Daemon:
         asr = None
         audio_cfg = self.cfg.get("audio", {})
         asr_cfg = self.cfg.get("asr", {})
+        words = load_words()
+        corrections = load_corrections()
+        recent = list(self.history)
         try:
             if wav_path:
                 proc = await asyncio.create_subprocess_exec(
@@ -275,6 +294,8 @@ class Daemon:
                 enable_punc=as_bool(asr_cfg.get("enable_punc"), True),
                 enable_itn=as_bool(asr_cfg.get("enable_itn"), True),
                 on_partial=on_partial,
+                hotwords=words,
+                recent=recent,
             )
             await asr.open()
 
@@ -339,7 +360,7 @@ class Daemon:
                 return
 
             raw = text
-            text = clean_text(raw)
+            text = apply_corrections(clean_text(raw), corrections)
             log.info("识别结果: %s", text)
 
             # 先让麦克风停下，再做可能较慢的润色
@@ -381,8 +402,19 @@ class Daemon:
                             pass
 
                     refined = await loop.run_in_executor(
-                        None, llm_refine_stream, text, self.cfg, on_refine_partial
+                        None,
+                        partial(
+                            llm_refine_stream,
+                            text,
+                            self.cfg,
+                            on_refine_partial,
+                            recent=recent,
+                            words=words,
+                            corrections=corrections,
+                        ),
                     )
+                    if refined:
+                        refined = apply_corrections(refined, corrections)
                     if refined and refined != text:
                         log.info("润色结果: %s", refined)
                         text = refined
@@ -393,6 +425,8 @@ class Daemon:
                 else:
                     log.info("文本已够干净，跳过润色")
 
+            if text:
+                self.remember(text)
             # 一次性提交最终文本，全程不做删除/替换
             self.emit(f"F {text}")
         except Exception as exc:  # noqa: BLE001
