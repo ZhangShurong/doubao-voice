@@ -249,7 +249,11 @@ def apply_corrections(
         return text
     pairs = load_corrections() if corrections is None else corrections
     for wrong, right in sorted(pairs, key=lambda item: len(item[0]), reverse=True):
-        text = text.replace(wrong, right)
+        if wrong.isascii():
+            # 英文缩写常被 ASR 在大小写间来回改（SKR/Skr/skr）
+            text = re.sub(re.escape(wrong), lambda _match: right, text, flags=re.IGNORECASE)
+        else:
+            text = text.replace(wrong, right)
     return text
 
 
