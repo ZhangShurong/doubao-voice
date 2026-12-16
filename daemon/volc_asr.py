@@ -294,8 +294,9 @@ class VolcStreamingASR:
 
     @staticmethod
     def _norm(text: str) -> str:
-        """比较用：忽略大小写和句末标点。"""
-        return text.casefold().strip(" \t\r\n。！？!?，、；：,…")
+        """比较用：忽略大小写和首尾标点（含英文句点等所有非单词字符）。"""
+        cleaned = re.sub(r"[\W_]+$", "", text.casefold().strip())
+        return re.sub(r"^[\W_]+", "", cleaned)
 
     @classmethod
     def _same_utterance(cls, previous: str, current: str) -> bool:
