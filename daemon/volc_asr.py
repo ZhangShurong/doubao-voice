@@ -38,7 +38,7 @@ NEG_WITH_SEQUENCE = 0b0011
 JSON_SER = 0b0001
 GZIP = 0b0001
 
-DEFAULT_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel"
+DEFAULT_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
 DEFAULT_RESOURCE = "volc.seedasr.sauc.duration"
 
 log = logging.getLogger("voxd.asr")
@@ -170,6 +170,7 @@ class VolcStreamingASR:
         end_window_ms: int = 500,
         enable_punc: bool = True,
         enable_itn: bool = True,
+        enable_nonstream: bool = False,
         hotwords: list[str] | None = None,
         recent: list[str] | None = None,
     ) -> None:
@@ -181,6 +182,7 @@ class VolcStreamingASR:
         self._end_window_ms = end_window_ms
         self._enable_punc = enable_punc
         self._enable_itn = enable_itn
+        self._enable_nonstream = enable_nonstream
         self._hotwords = hotwords
         self._recent = recent
 
@@ -231,6 +233,7 @@ class VolcStreamingASR:
             },
             "request": {
                 "model_name": "bigmodel",
+                "enable_nonstream": self._enable_nonstream,
                 "enable_itn": self._enable_itn,
                 "enable_punc": self._enable_punc,
                 "enable_ddc": False,

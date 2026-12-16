@@ -41,7 +41,7 @@ from refine import (  # noqa: E402
     preview_text,
     refine_stream as llm_refine_stream,
 )
-from volc_asr import DEFAULT_RESOURCE, VolcStreamingASR  # noqa: E402
+from volc_asr import DEFAULT_RESOURCE, DEFAULT_URL, VolcStreamingASR  # noqa: E402
 
 log = logging.getLogger("voxd")
 
@@ -54,8 +54,10 @@ CONFIG_PATH = os.environ.get(
 DEFAULTS = {
     "asr": {
         "resource_id": DEFAULT_RESOURCE,
+        "url": DEFAULT_URL,
         "enable_punc": "true",
         "enable_itn": "true",
+        "enable_nonstream": "false",
         "max_seconds": "120",
         "end_window_size": "500",
     },
@@ -312,9 +314,11 @@ class Daemon:
             asr = VolcStreamingASR(
                 self.api_key,
                 resource_id=asr_cfg.get("resource_id", DEFAULT_RESOURCE),
+                url=asr_cfg.get("url") or DEFAULT_URL,
                 end_window_ms=int(asr_cfg.get("end_window_size", 500)),
                 enable_punc=as_bool(asr_cfg.get("enable_punc"), True),
                 enable_itn=as_bool(asr_cfg.get("enable_itn"), True),
+                enable_nonstream=as_bool(asr_cfg.get("enable_nonstream"), False),
                 on_partial=on_partial,
                 hotwords=hotwords,
                 recent=recent,
@@ -354,21 +358,33 @@ class Daemon:
                 chunks = 1
 
             max_chunks = max(1, int(float(asr_cfg.get("max_seconds", 120)) * 10))
+            audio_buf = bytearray()
+            hit_limit = False
             while not self.stop_evt.is_set():
-                chunk = await proc.stdout.read(CHUNK_BYTES)
-                if not chunk:
+                data = await proc.stdout.read(65536)
+                if not data:
                     break
-                await asr.send_audio(chunk)
-                if wav_path:
-                    # 文件比实时快得多，故意放慢，模拟真实麦克风
-                    await asyncio.sleep(0.1)
-                chunks += 1
-                if chunks % 2 == 0:
-                    level = min(100, int(peak_of(chunk) / 80))
-                    self.emit(f"L {level}", only_watchers=True)
-                if chunks >= max_chunks:
-                    log.info("达到时长上限 %.0fs，自动收尾", chunks / 10)
+                audio_buf.extend(data)
+                # 按固定 100ms 帧发送，避免 PipeWire 小块/突发块导致服务端结果抖动
+                while len(audio_buf) >= CHUNK_BYTES:
+                    chunk = bytes(audio_buf[:CHUNK_BYTES])
+                    del audio_buf[:CHUNK_BYTES]
+                    await asr.send_audio(chunk)
+                    if wav_path:
+                        # 文件比实时快得多，故意放慢，模拟真实麦克风
+                        await asyncio.sleep(0.1)
+                    chunks += 1
+                    if chunks % 2 == 0:
+                        level = min(100, int(peak_of(chunk) / 80))
+                        self.emit(f"L {level}", only_watchers=True)
+                    if chunks >= max_chunks:
+                        log.info("达到时长上限 %.0fs，自动收尾", chunks / 10)
+                        hit_limit = True
+                        break
+                if hit_limit or self.stop_evt.is_set():
                     break
+            if audio_buf and not hit_limit and not self.cancel_requested:
+                await asr.send_audio(bytes(audio_buf))
 
             if self.cancel_requested:
                 log.info("会话取消")
@@ -406,8 +422,12 @@ class Daemon:
                     loop = asyncio.get_running_loop()
                     base_text = text
                     preview_state = {"t": 0.0, "display": base_text}
+                    refine_started = time.monotonic()
+                    first_token_at: list[float | None] = [None]
 
                     def on_refine_partial(acc: str) -> None:
+                        if first_token_at[0] is None:
+                            first_token_at[0] = time.monotonic()
                         now = time.monotonic()
                         if now - preview_state["t"] < 0.08:
                             return
@@ -436,6 +456,15 @@ class Daemon:
                             corrections=corrections,
                         ),
                     )
+                    refine_elapsed_ms = (time.monotonic() - refine_started) * 1000
+                    if first_token_at[0] is not None:
+                        log.info(
+                            "润色耗时: 首token %.0fms, 总计 %.0fms",
+                            (first_token_at[0] - refine_started) * 1000,
+                            refine_elapsed_ms,
+                        )
+                    else:
+                        log.info("润色耗时: %.0fms（无流式预览）", refine_elapsed_ms)
                     if refined:
                         refined = apply_corrections(refined, corrections)
                     if refined and refined != text:

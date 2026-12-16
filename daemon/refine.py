@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import json
+import http.client
 import os
 import re
-import urllib.error
-import urllib.request
+import threading
+from difflib import SequenceMatcher
 from typing import Callable
+from urllib.parse import urlsplit
 
 # 句首语气词，按长度从长到短匹配
 FILLERS = ("就是说", "然后就是", "那个", "这个", "嗯", "呃", "额", "啊", "唉")
@@ -31,6 +33,8 @@ MODAL_TAIL_RE = re.compile(r"[啊呀吧呢嘛哦啦咯](?=[，。！？!?,.!?;:�
 CJK_LATIN_ADJ_RE = re.compile(r"(?:[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff])")
 # 句号/问号/感叹号后面还有内容
 INNER_SENTENCE_END_RE = re.compile(r"[。！？!?]\s*[^\s]")
+# 需要在润色中保持不变的拉丁词/型号/多位数字
+KEY_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*|[0-9]{2,}")
 
 # 这些词后面不可能真的结束一句话，多半是 VAD 在停顿处硬插了标点
 DANGLING_TAIL = (
@@ -321,6 +325,99 @@ def preview_text(original: str, partial: str) -> str:
     return partial + original[consumed:]
 
 
+def select_relevant(
+    items: list,
+    text: str,
+    limit: int,
+    key: Callable[[object], str] | None = None,
+) -> list:
+    """按与当前文本的字面/双字重合度筛选上下文，避免全量塞 prompt。"""
+    if not items:
+        return []
+    text_lower = text.casefold()
+    text_tokens = _match_tokens(text_lower)
+    scored: list[tuple[int, int, object]] = []
+    for index, item in enumerate(items):
+        candidate = key(item) if key else str(item)
+        low = " ".join(candidate.split()).casefold()
+        if not low:
+            continue
+        if low in text_lower:
+            score = 1000 + len(low)
+        else:
+            overlap = len(_match_tokens(low) & text_tokens)
+            if overlap <= 0:
+                continue
+            score = overlap
+        scored.append((score, -index, item))
+    scored.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    return [item for _, _, item in scored[:limit]]
+
+
+def _match_tokens(text: str) -> set[str]:
+    tokens = set(re.findall(r"[a-z0-9]+", text))
+    cjk = "".join(re.findall(r"[\u4e00-\u9fff]", text))
+    if len(cjk) == 1:
+        tokens.add(cjk)
+    for index in range(len(cjk) - 1):
+        tokens.add(cjk[index : index + 2])
+    return tokens
+
+
+def _preserves_key_tokens(original: str, result: str) -> bool:
+    def tokens(value: str) -> set[str]:
+        return {
+            token.casefold()
+            for token in KEY_TOKEN_RE.findall(value)
+            if len(token) >= 2
+        }
+
+    original_tokens = tokens(original)
+    result_tokens = tokens(result)
+    # 原有的英文词、型号和多位数字不能丢，也不能凭空冒出新的英文词
+    return original_tokens <= result_tokens and result_tokens <= original_tokens
+
+
+_conn_lock = threading.Lock()
+_conn: http.client.HTTPConnection | None = None
+_conn_key: tuple[str, str, int] | None = None
+
+
+def _close_conn() -> None:
+    global _conn, _conn_key
+    if _conn is not None:
+        try:
+            _conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _conn = None
+    _conn_key = None
+
+
+def _get_conn(base_url: str, timeout: float) -> tuple[http.client.HTTPConnection, object]:
+    global _conn, _conn_key
+    parsed = urlsplit(base_url)
+    scheme = parsed.scheme or "https"
+    host = parsed.hostname
+    if not host or scheme not in ("http", "https"):
+        raise ValueError(f"invalid base_url: {base_url}")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    key = (scheme, host, port)
+    if _conn is not None and _conn_key != key:
+        _close_conn()
+    if _conn is None:
+        if scheme == "https":
+            _conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+        else:
+            _conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        _conn_key = key
+    else:
+        _conn.timeout = timeout
+        if _conn.sock is not None:
+            _conn.sock.settimeout(timeout)
+    return _conn, parsed
+
+
 def _chat_stream(
     messages: list[dict],
     conf: dict,
@@ -338,48 +435,85 @@ def _chat_stream(
             "stream": True,
         }
     ).encode()
-    request = urllib.request.Request(
-        f"{conf['base_url']}/chat/completions",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=conf["timeout"]) as response:
-        content_type = (response.headers.get("Content-Type") or "").lower()
-        if "text/event-stream" not in content_type:
-            # 兼容忽略 stream 参数、直接返回完整 JSON 的实现
-            data = json.loads(response.read().decode())
-            content = data["choices"][0]["message"]["content"] or ""
-            if content and on_partial:
-                on_partial(content)
-            return content
-
-        pieces: list[str] = []
-        for raw_line in response:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
+    with _conn_lock:
+        last_error: Exception | None = None
+        for attempt in range(2):
             try:
-                chunk = json.loads(data)
-                choices = chunk.get("choices") or []
-                if not choices:
+                conn, parsed = _get_conn(conf["base_url"], conf["timeout"])
+                path = (parsed.path.rstrip("/") or "") + "/chat/completions"
+                if parsed.query:
+                    path += "?" + parsed.query
+                conn.request("POST", path, body=payload, headers=headers)
+                response = conn.getresponse()
+                status = response.status
+                if status < 200 or status >= 300:
+                    body = response.read().decode("utf-8", errors="replace")
+                    _close_conn()
+                    raise ValueError(f"HTTP {status}: {body[:200]}")
+                content_type = (response.getheader("Content-Type") or "").lower()
+                if "text/event-stream" not in content_type:
+                    # 兼容忽略 stream 参数、直接返回完整 JSON 的实现
+                    data = json.loads(response.read().decode())
+                    content = data["choices"][0]["message"]["content"] or ""
+                    if response.will_close:
+                        _close_conn()
+                    if content and on_partial:
+                        on_partial(content)
+                    return content
+
+                pieces: list[str] = []
+                while True:
+                    raw_line = response.readline()
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        piece = delta.get("content") or ""
+                    except (ValueError, AttributeError):
+                        continue
+                    if piece:
+                        pieces.append(piece)
+                        if on_partial:
+                            on_partial("".join(pieces))
+                # 读完 SSE 尾部，连接才能被下一次请求复用
+                try:
+                    response.read()
+                except Exception:  # noqa: BLE001
+                    _close_conn()
+                else:
+                    if response.will_close:
+                        _close_conn()
+                return "".join(pieces)
+            except ValueError:
+                raise
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError) as exc:
+                last_error = exc
+                _close_conn()
+                if attempt == 0:
                     continue
-                delta = choices[0].get("delta") or {}
-                piece = delta.get("content") or ""
-            except (ValueError, AttributeError):
-                continue
-            if piece:
-                pieces.append(piece)
-                if on_partial:
-                    on_partial("".join(pieces))
-        return "".join(pieces)
+                raise
+            except (http.client.HTTPException, OSError) as exc:
+                last_error = exc
+                _close_conn()
+                raise
+        if last_error is not None:
+            raise last_error
+        return ""
 
 
 def refine_stream(
@@ -402,6 +536,15 @@ def refine_stream(
     api_key = os.environ.get(conf["api_key_env"], "").strip()
     if not api_key:
         return None
+    prompt_words = select_relevant(words or [], text, MAX_PROMPT_WORDS)
+    prompt_corrections = select_relevant(
+        corrections or [],
+        text,
+        MAX_PROMPT_CORRECTIONS,
+        key=lambda pair: f"{pair[0]} {pair[1]}",
+    )
+    prompt_recent = list(recent or [])
+    prompt_typed = select_relevant(typed or [], text, MAX_TYPED_TEXTS)
 
     try:
         result = _chat_stream(
@@ -409,7 +552,10 @@ def refine_stream(
                 {
                     "role": "system",
                     "content": build_system_prompt(
-                        words, corrections, recent, typed
+                        prompt_words,
+                        prompt_corrections,
+                        prompt_recent,
+                        prompt_typed,
                     ),
                 },
                 {"role": "user", "content": text},
@@ -418,7 +564,13 @@ def refine_stream(
             api_key,
             on_partial,
         )
-    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, OSError):
+    except (
+        TimeoutError,
+        KeyError,
+        ValueError,
+        OSError,
+        http.client.HTTPException,
+    ):
         return None
 
     result = result.strip().strip("\"“”")
@@ -426,6 +578,12 @@ def refine_stream(
         return None
     # 长度守卫：删改可以短，但不能长出一大截，也不能只剩几个字
     if not (0.45 * len(text) <= len(result) <= 1.15 * len(text)):
+        return None
+    # 关键英文词/型号/数字必须保留，不能凭空新增英文词
+    if not _preserves_key_tokens(text, result):
+        return None
+    # 文本相似度守卫，防止润色跑题改写成另一句话
+    if SequenceMatcher(None, text, result).ratio() < 0.5:
         return None
     return result
 
