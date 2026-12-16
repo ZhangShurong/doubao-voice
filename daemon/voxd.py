@@ -11,6 +11,7 @@
                        S                 麦克风就绪，开始收音
                        L <0-100>         音量电平
                        P <text>          实时中间结果
+                       T <text>          流式润色预览
                        F <text>          最终结果
                        E <message>       出错
 """
@@ -28,7 +29,13 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from refine import clean as clean_text, llm_config, looks_oral, refine as llm_refine  # noqa: E402
+from refine import (  # noqa: E402
+    clean as clean_text,
+    llm_config,
+    looks_oral,
+    preview_text,
+    refine_stream as llm_refine_stream,
+)
 from volc_asr import DEFAULT_RESOURCE, VolcStreamingASR  # noqa: E402
 
 log = logging.getLogger("voxd")
@@ -354,7 +361,28 @@ class Daemon:
                 if worth and conf["enabled"] and conf["model"]:
                     self.emit("W", only_watchers=True)
                     loop = asyncio.get_running_loop()
-                    refined = await loop.run_in_executor(None, llm_refine, text, self.cfg)
+                    base_text = text
+                    preview_state = {"t": 0.0, "display": base_text}
+
+                    def on_refine_partial(acc: str) -> None:
+                        now = time.monotonic()
+                        if now - preview_state["t"] < 0.08:
+                            return
+                        display = preview_text(base_text, acc)
+                        if not display or display == preview_state["display"]:
+                            return
+                        preview_state["t"] = now
+                        preview_state["display"] = display
+                        try:
+                            loop.call_soon_threadsafe(
+                                self.emit, "T " + display.replace("\n", " ")
+                            )
+                        except RuntimeError:
+                            pass
+
+                    refined = await loop.run_in_executor(
+                        None, llm_refine_stream, text, self.cfg, on_refine_partial
+                    )
                     if refined and refined != text:
                         log.info("润色结果: %s", refined)
                         text = refined

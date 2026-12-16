@@ -11,6 +11,7 @@ import os
 import re
 import urllib.error
 import urllib.request
+from typing import Callable
 
 # 句首语气词，按长度从长到短匹配
 FILLERS = ("就是说", "然后就是", "那个", "这个", "嗯", "呃", "额", "啊", "唉")
@@ -162,7 +163,38 @@ def llm_config(cfg: dict) -> dict:
     }
 
 
-def _chat(messages: list[dict], conf: dict, api_key: str) -> str:
+def preview_text(original: str, partial: str) -> str:
+    """流式润色时的过渡显示：已润色前缀 + 尚未替换的原文后缀。
+
+    直接显示 partial 会在第一个 token 到达时把整段预编辑缩成两三个字，
+    再慢慢长回来，观感反而更差。这里把原文还没被润色覆盖的部分接在后面，
+    文字长度基本保持稳定，只把已润色的地方逐步替换掉。
+    """
+    partial = partial.replace("\r", " ").replace("\n", " ")
+    if not partial:
+        return original
+    # 编辑距离对齐：找 original 的最短前缀，使它和当前 partial 最接近。
+    # 平局取更短前缀，优先保留更多尚未被润色覆盖的原文尾巴。
+    prev = list(range(len(original) + 1))
+    for i, ch in enumerate(partial, start=1):
+        cur = [i] + [0] * len(original)
+        for j, orig_ch in enumerate(original, start=1):
+            cur[j] = min(
+                prev[j] + 1,
+                cur[j - 1] + 1,
+                prev[j - 1] + (0 if ch == orig_ch else 1),
+            )
+        prev = cur
+    consumed = min(range(len(original) + 1), key=lambda j: (prev[j], j))
+    return partial + original[consumed:]
+
+
+def _chat_stream(
+    messages: list[dict],
+    conf: dict,
+    api_key: str,
+    on_partial: Callable[[str], None] | None = None,
+) -> str:
     payload = json.dumps(
         {
             "model": conf["model"],
@@ -171,6 +203,7 @@ def _chat(messages: list[dict], conf: dict, api_key: str) -> str:
             "max_tokens": 800,
             # seed 系列默认会先吐思考链，输入法场景必须关掉
             "thinking": {"type": "disabled"},
+            "stream": True,
         }
     ).encode()
     request = urllib.request.Request(
@@ -179,16 +212,50 @@ def _chat(messages: list[dict], conf: dict, api_key: str) -> str:
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "Accept": "text/event-stream",
         },
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=conf["timeout"]) as response:
-        data = json.loads(response.read().decode())
-    return (data["choices"][0]["message"]["content"] or "").strip()
+        content_type = (response.headers.get("Content-Type") or "").lower()
+        if "text/event-stream" not in content_type:
+            # 兼容忽略 stream 参数、直接返回完整 JSON 的实现
+            data = json.loads(response.read().decode())
+            content = data["choices"][0]["message"]["content"] or ""
+            if content and on_partial:
+                on_partial(content)
+            return content
+
+        pieces: list[str] = []
+        for raw_line in response:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                piece = delta.get("content") or ""
+            except (ValueError, AttributeError):
+                continue
+            if piece:
+                pieces.append(piece)
+                if on_partial:
+                    on_partial("".join(pieces))
+        return "".join(pieces)
 
 
-def refine(text: str, cfg: dict) -> str | None:
-    """调用 LLM 润色。未启用、没 key、失败或结果不可信时返回 None。"""
+def refine_stream(
+    text: str,
+    cfg: dict,
+    on_partial: Callable[[str], None] | None = None,
+) -> str | None:
+    """流式调用 LLM 润色。失败或结果不可信时返回 None。"""
     conf = llm_config(cfg)
     if not conf["enabled"] or not conf["model"]:
         return None
@@ -200,13 +267,14 @@ def refine(text: str, cfg: dict) -> str | None:
         return None
 
     try:
-        result = _chat(
+        result = _chat_stream(
             [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": text},
             ],
             conf,
             api_key,
+            on_partial,
         )
     except (urllib.error.URLError, TimeoutError, KeyError, ValueError, OSError):
         return None
@@ -218,3 +286,8 @@ def refine(text: str, cfg: dict) -> str | None:
     if not (0.45 * len(text) <= len(result) <= 1.15 * len(text)):
         return None
     return result
+
+
+def refine(text: str, cfg: dict) -> str | None:
+    """兼容旧调用：不关心流式预览时直接拿最终结果。"""
+    return refine_stream(text, cfg)

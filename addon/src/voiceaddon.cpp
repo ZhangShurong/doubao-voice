@@ -158,6 +158,7 @@ private:
         suppressed_ = false;
         aborted_ = false;
         partial_.clear();
+        pendingPreedit_.clear();
         preeditDirty_ = false;
         debugLog("start program=" + context->program());
 
@@ -191,6 +192,7 @@ private:
         }
         icRef_.unwatch();
         partial_.clear();
+        pendingPreedit_.clear();
         preeditDirty_ = false;
         listening_ = false;
         settling_ = false;
@@ -319,8 +321,17 @@ private:
                 if (!aborted_ && !suppressed_ && (listening_ || settling_) && !body.empty()) {
                     if (body != partial_) {
                         partial_ = body;
+                        pendingPreedit_ = body;
                         preeditDirty_ = true;
                     }
+                }
+                break;
+            case 'T':
+                // 流式润色预览：只更新光标处的显示，不改 partial_。
+                // daemon 中途挂掉时仍回退提交完整的 ASR 原文，而不是半截润色。
+                if (!aborted_ && !suppressed_ && settling_ && !body.empty()) {
+                    pendingPreedit_ = body;
+                    preeditDirty_ = true;
                 }
                 break;
             case 'F':
@@ -350,8 +361,8 @@ private:
         if (preeditDirty_) {
             preeditDirty_ = false;
             if (!aborted_ && !suppressed_ && (listening_ || settling_) &&
-                !partial_.empty()) {
-                setPreedit(partial_);
+                !pendingPreedit_.empty()) {
+                setPreedit(pendingPreedit_);
             }
         }
     }
@@ -414,6 +425,7 @@ private:
     int fd_ = -1;
     std::string inbuf_;
     std::string partial_;
+    std::string pendingPreedit_;
     bool listening_ = false;   // 按住触发键、麦克风收音中
     bool settling_ = false;    // 已松手，等 daemon 的 F/E（预编辑先挂着）
     bool suppressed_ = false;  // 用户开始敲字，预编辑已撤掉
