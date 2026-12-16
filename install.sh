@@ -126,9 +126,10 @@ cat <<EOF
   指示器    doubao-indicator.service（已启动）
 
 还需要一步才算生效：
-  重启 fcitx5，让插件二进制被重新加载。
-  KDE 下最省事的方式是注销重登；或执行：
-      fcitx5-remote -e; setsid fcitx5 -d
+  注销重新登录 KDE，让 fcitx5 重新加载插件二进制。
+  不要直接执行 fcitx5-remote -e; setsid fcitx5 -d：
+  在 KDE Wayland 下这会绕过 fcitx5-wayland-launcher，丢掉 KWin 的
+  原生输入法连接，Rime 等输入法会无法接收按键，只能注销重登恢复。
 
 改配置后重启服务即可，不用动插件：
       systemctl --user restart doubao-voice

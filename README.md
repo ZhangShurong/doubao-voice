@@ -37,7 +37,10 @@ cd ~/Projects/doubao-voice
 ./install.sh
 ```
 
-装完之后**重启 fcitx5**（KDE 下注销重登最省事），让插件二进制被重新加载。
+装完之后需要让 fcitx5 重新加载插件二进制：**KDE Wayland 下请注销重登**。
+不要直接执行 `fcitx5-remote -e; setsid fcitx5 -d`：这会绕过 KDE 的
+`fcitx5-wayland-launcher`，丢掉 KWin 的原生 Wayland 输入法连接，
+Rime 等输入法会加载但无法接收按键，只能再注销重登恢复。
 指示器由 `doubao-indicator.service` 管理，安装脚本会直接启动它；
 同一条会话只跑一份（`indicator.py` 里有 flock 兜底）。
 
@@ -77,7 +80,7 @@ model = doubao-seed-2-1-lite-260915
 
 触发键写在 `~/.config/doubao-voice/key`，可选值：
 `Super_R`（默认）、`Super_L`、`Control_R`、`Control_L`、`Alt_R`、`Menu`、`F9`、`F8`。
-生效需要重启 fcitx5。
+生效需要在 KDE Wayland 下注销重登（不要裸重启 fcitx5，见上文）。
 
 ## 润色
 
