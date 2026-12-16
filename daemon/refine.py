@@ -525,16 +525,27 @@ def refine_stream(
     typed: list[str] | None = None,
     words: list[str] | None = None,
     corrections: list[tuple[str, str]] | None = None,
+    on_reject: Callable[[str], None] | None = None,
 ) -> str | None:
     """流式调用 LLM 润色。失败或结果不可信时返回 None。"""
+    def reject(reason: str) -> None:
+        if on_reject:
+            on_reject(reason)
+
     conf = llm_config(cfg)
-    if not conf["enabled"] or not conf["model"]:
+    if not conf["enabled"]:
+        reject("disabled")
+        return None
+    if not conf["model"]:
+        reject("no_model")
         return None
     if len(text) < conf["min_chars"]:
+        reject("too_short")
         return None
 
     api_key = os.environ.get(conf["api_key_env"], "").strip()
     if not api_key:
+        reject("no_key")
         return None
     prompt_words = select_relevant(words or [], text, MAX_PROMPT_WORDS)
     prompt_corrections = select_relevant(
@@ -571,19 +582,24 @@ def refine_stream(
         OSError,
         http.client.HTTPException,
     ):
+        reject("request_error")
         return None
 
     result = result.strip().strip("\"“”")
     if not result:
+        reject("empty")
         return None
     # 长度守卫：删改可以短，但不能长出一大截，也不能只剩几个字
     if not (0.45 * len(text) <= len(result) <= 1.15 * len(text)):
+        reject("guard_length")
         return None
     # 关键英文词/型号/数字必须保留，不能凭空新增英文词
     if not _preserves_key_tokens(text, result):
+        reject("guard_key_tokens")
         return None
     # 文本相似度守卫，防止润色跑题改写成另一句话
     if SequenceMatcher(None, text, result).ratio() < 0.5:
+        reject("guard_similarity")
         return None
     return result
 

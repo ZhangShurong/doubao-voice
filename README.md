@@ -131,6 +131,35 @@ min_chars = 8
 
 key 放在环境变量里（默认 `ARK_API_KEY`），任何 OpenAI 兼容接口都能接。
 
+## 指标与日志
+
+每次听写结束会追加一行结构化指标到本地文件（默认 `0600` 权限，不记录正文）：
+
+```
+~/.local/state/doubao-voice/metrics.jsonl
+```
+
+记录内容包括：音频就绪耗时、ASR 首包/中间结果间隔、松手到 ASR 完成、
+松手到最终提交、润色首 token/总耗时、润色状态与守卫拒绝原因、
+热词/语气上下文数量、错误信息（截断）。
+
+查看汇总：
+
+```bash
+python3 scripts/metrics.py --limit 100
+```
+
+实时看日志：
+
+```bash
+journalctl --user -u doubao-voice -f
+```
+
+环境变量：
+
+- `VOX_METRICS=0`：关闭本地指标写入
+- `VOX_METRICS_FILE=/path/metrics.jsonl`：覆盖指标文件路径
+
 几个安全阀：
 
 - 输出长度必须在原文 0.45~1.15 倍之间，否则丢弃，用原文

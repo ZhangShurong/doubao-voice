@@ -23,11 +23,13 @@ import argparse
 import array
 import asyncio
 import configparser
+import json
 import logging
 import os
 import signal
 import sys
 import time
+from datetime import datetime
 from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -146,6 +148,52 @@ def peak_of(chunk: bytes) -> int:
     return max(abs(x) for x in samples)
 
 
+def _percentile(values: list[float], ratio: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * ratio))))
+    return ordered[index]
+
+
+def metrics_enabled() -> bool:
+    return os.environ.get("VOX_METRICS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def metrics_path() -> str:
+    override = os.environ.get("VOX_METRICS_FILE")
+    if override:
+        return os.path.expanduser(override)
+    state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state"
+    )
+    return os.path.join(state_home, "doubao-voice", "metrics.jsonl")
+
+
+def write_metrics(event: dict) -> None:
+    """把一次会话的结构化指标追加到本地 JSONL（不记录正文）。"""
+    if not metrics_enabled():
+        return
+    try:
+        path = metrics_path()
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("写入指标失败: %s", exc)
+
+
 class Daemon:
     def __init__(self, api_key: str, cfg: dict) -> None:
         self.api_key = api_key
@@ -161,6 +209,7 @@ class Daemon:
         self.wav_path: str | None = None
         # 最近几条最终文本只留在内存里，用于 ASR/润色上下文
         self.history: list[str] = []
+        self.release_monotonic: float | None = None
 
     def remember(self, text: str) -> None:
         text = " ".join(text.split())
@@ -223,12 +272,15 @@ class Daemon:
                         continue
                     self.stop_evt.clear()
                     self.cancel_requested = False
+                    self.release_monotonic = None
                     self.session_task = asyncio.create_task(
                         self.run_session(self.wav_path, typed_context=list(typed))
                     )
                 elif cmd == "STOP":
+                    self.release_monotonic = time.monotonic()
                     self.stop_evt.set()
                 elif cmd == "CANCEL":
+                    self.release_monotonic = time.monotonic()
                     self.cancel_requested = True
                     self.stop_evt.set()
         except (ConnectionResetError, BrokenPipeError):
@@ -276,6 +328,9 @@ class Daemon:
     ) -> None:
         proc = None
         asr = None
+        session_started = time.monotonic()
+        audio_ready_at: float | None = None
+        partial_times: list[float] = []
         audio_cfg = self.cfg.get("audio", {})
         asr_cfg = self.cfg.get("asr", {})
         words = load_words()
@@ -288,6 +343,19 @@ class Daemon:
             if item and item not in seen_hotwords:
                 seen_hotwords.add(item)
                 hotwords.append(item)
+        endpoint = asr_cfg.get("url") or DEFAULT_URL
+        enable_nonstream = as_bool(asr_cfg.get("enable_nonstream"), False)
+        metrics: dict = {
+            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "mode": "wav" if wav_path else "mic",
+            "endpoint": endpoint,
+            "enable_nonstream": enable_nonstream,
+            "words_count": len(words),
+            "typed_count": len(typed),
+            "recent_count": len(recent),
+            "hotword_count": len(hotwords),
+            "outcome": "unknown",
+        }
         try:
             if wav_path:
                 proc = await asyncio.create_subprocess_exec(
@@ -308,22 +376,28 @@ class Daemon:
                 self.emit("R", only_watchers=True)
 
             def on_partial(text: str) -> None:
+                now = time.monotonic()
+                partial_times.append(now)
+                if len(partial_times) == 1:
+                    reference = audio_ready_at if audio_ready_at is not None else session_started
+                    metrics["first_partial_ms"] = round((now - reference) * 1000)
                 log.info("中间结果: %s", text)
                 self.emit(f"P {text}")
 
             asr = VolcStreamingASR(
                 self.api_key,
                 resource_id=asr_cfg.get("resource_id", DEFAULT_RESOURCE),
-                url=asr_cfg.get("url") or DEFAULT_URL,
+                url=endpoint,
                 end_window_ms=int(asr_cfg.get("end_window_size", 500)),
                 enable_punc=as_bool(asr_cfg.get("enable_punc"), True),
                 enable_itn=as_bool(asr_cfg.get("enable_itn"), True),
-                enable_nonstream=as_bool(asr_cfg.get("enable_nonstream"), False),
+                enable_nonstream=enable_nonstream,
                 on_partial=on_partial,
                 hotwords=hotwords,
                 recent=recent,
             )
             await asr.open()
+            metrics["asr_open_ms"] = round((time.monotonic() - session_started) * 1000)
 
             if wav_path:
                 # 文件输入不用等麦克风，直接开始
@@ -338,18 +412,25 @@ class Daemon:
                     if chunk is None:
                         log.info("麦克风就绪前已松手")
                         self.emit("E cancelled")
+                        metrics["outcome"] = "cancelled"
+                        metrics["reason"] = "released_before_audio"
                         return
                     if not chunk:
                         log.warning("麦克风没有可用音频，放弃本次会话")
                         self.emit("E mic unavailable")
+                        metrics["outcome"] = "error"
+                        metrics["error"] = "mic unavailable"
                         return
                     if peak_of(chunk) > 0:
                         break
 
                 peak = peak_of(chunk)
+                audio_ready_at = time.monotonic()
+                metrics["mic_ready_ms"] = round((audio_ready_at - wait_started) * 1000)
+                metrics["audio_ready_ms"] = round((audio_ready_at - session_started) * 1000)
                 log.info(
                     "音频就绪 %.0fms peak=%d",
-                    (time.monotonic() - wait_started) * 1000,
+                    (audio_ready_at - wait_started) * 1000,
                     peak,
                 )
                 self.emit("S")
@@ -389,25 +470,40 @@ class Daemon:
             if self.cancel_requested:
                 log.info("会话取消")
                 self.emit("E cancelled")
+                metrics["outcome"] = "cancelled"
                 return
 
+            finish_started = time.monotonic()
             text = await asr.finish()
+            finish_done = time.monotonic()
+            metrics["asr_finish_wait_ms"] = round((finish_done - finish_started) * 1000)
+            if self.release_monotonic is not None:
+                metrics["release_to_asr_ms"] = round(
+                    (finish_done - self.release_monotonic) * 1000
+                )
             if asr.error:
                 log.warning("ASR 报错: %s", asr.error)
                 self.emit(f"E {asr.error}")
+                metrics["outcome"] = "error"
+                metrics["error"] = f"asr: {str(asr.error)[:120]}"
                 return
 
             raw = text
+            metrics["asr_chars"] = len(raw)
             text = apply_corrections(clean_text(raw), corrections)
             log.info("识别结果: %s", text)
 
             # 先让麦克风停下，再做可能较慢的润色
             if proc is not None:
+                proc_stop_started = time.monotonic()
                 try:
                     proc.terminate()
                     await asyncio.wait_for(proc.wait(), 1)
                 except Exception:  # noqa: BLE001
                     pass
+                metrics["proc_stop_ms"] = round(
+                    (time.monotonic() - proc_stop_started) * 1000
+                )
                 proc = None
 
             if text:
@@ -424,6 +520,7 @@ class Daemon:
                     preview_state = {"t": 0.0, "display": base_text}
                     refine_started = time.monotonic()
                     first_token_at: list[float | None] = [None]
+                    reject_reasons: list[str] = []
 
                     def on_refine_partial(acc: str) -> None:
                         if first_token_at[0] is None:
@@ -454,10 +551,15 @@ class Daemon:
                             typed=typed,
                             words=words,
                             corrections=corrections,
+                            on_reject=reject_reasons.append,
                         ),
                     )
                     refine_elapsed_ms = (time.monotonic() - refine_started) * 1000
+                    metrics["refine_total_ms"] = round(refine_elapsed_ms)
                     if first_token_at[0] is not None:
+                        metrics["refine_first_token_ms"] = round(
+                            (first_token_at[0] - refine_started) * 1000
+                        )
                         log.info(
                             "润色耗时: 首token %.0fms, 总计 %.0fms",
                             (first_token_at[0] - refine_started) * 1000,
@@ -470,21 +572,76 @@ class Daemon:
                     if refined and refined != text:
                         log.info("润色结果: %s", refined)
                         text = refined
+                        metrics["refine_status"] = "changed"
                     elif refined:
                         log.info("润色无改动")
+                        metrics["refine_status"] = "unchanged"
                     else:
-                        log.info("润色跳过或失败，用原文")
+                        reason = reject_reasons[-1] if reject_reasons else "unknown"
+                        log.info("润色跳过或失败，用原文（%s）", reason)
+                        metrics["refine_status"] = "fallback"
+                        metrics["refine_reject_reason"] = reason
                 else:
                     log.info("文本已够干净，跳过润色")
+                    metrics["refine_status"] = "skipped"
+                    if not worth:
+                        metrics["refine_skip_reason"] = "clean"
+                    elif not conf["enabled"]:
+                        metrics["refine_skip_reason"] = "disabled"
+                    elif not conf["model"]:
+                        metrics["refine_skip_reason"] = "no_model"
+            else:
+                metrics["refine_status"] = "skipped"
+                metrics["refine_skip_reason"] = "empty"
 
             if text:
                 self.remember(text)
+            metrics["final_chars"] = len(text)
+            metrics["outcome"] = "ok"
+            if self.release_monotonic is not None:
+                metrics["release_to_final_ms"] = round(
+                    (time.monotonic() - self.release_monotonic) * 1000
+                )
             # 一次性提交最终文本，全程不做删除/替换
             self.emit(f"F {text}")
         except Exception as exc:  # noqa: BLE001
             log.exception("会话失败")
             self.emit(f"E {type(exc).__name__}: {exc}")
+            metrics["outcome"] = "error"
+            metrics["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
         finally:
+            total_ms = round((time.monotonic() - session_started) * 1000)
+            metrics["total_ms"] = total_ms
+            metrics["partial_count"] = len(partial_times)
+            if len(partial_times) >= 2:
+                intervals = [
+                    (later - earlier) * 1000
+                    for earlier, later in zip(partial_times, partial_times[1:])
+                ]
+                metrics["partial_interval_p50_ms"] = round(
+                    _percentile(intervals, 0.5) or 0
+                )
+                metrics["partial_interval_p90_ms"] = round(
+                    _percentile(intervals, 0.9) or 0
+                )
+                metrics["partial_interval_max_ms"] = round(max(intervals))
+                metrics["partial_long_gaps"] = sum(1 for gap in intervals if gap > 800)
+            if (
+                audio_ready_at is not None
+                and self.release_monotonic is not None
+                and self.release_monotonic >= audio_ready_at
+            ):
+                metrics["speech_ms"] = round(
+                    (self.release_monotonic - audio_ready_at) * 1000
+                )
+            write_metrics(metrics)
+            log.info(
+                "会话统计: outcome=%s total=%dms partial=%d refine=%s",
+                metrics.get("outcome"),
+                total_ms,
+                len(partial_times),
+                metrics.get("refine_status", "-"),
+            )
             if proc is not None:
                 try:
                     proc.terminate()
@@ -527,6 +684,14 @@ async def main_async(args: argparse.Namespace) -> None:
         log.info("润色已启用: %s", llm.get("model") or "(未配置 model)")
     if args.resource:
         cfg.setdefault("asr", {})["resource_id"] = args.resource
+    asr_cfg = cfg.get("asr", {})
+    log.info(
+        "ASR 端点: %s (nonstream=%s)",
+        asr_cfg.get("url") or DEFAULT_URL,
+        as_bool(asr_cfg.get("enable_nonstream"), False),
+    )
+    if metrics_enabled():
+        log.info("指标文件: %s", metrics_path())
     daemon = Daemon(load_api_key(), cfg)
     if args.record:
         daemon.stop_evt.clear()
